@@ -14,6 +14,7 @@ mod batch;
 mod client;
 mod graphql;
 mod provider;
+mod ref_resolution;
 mod types;
 
 use std::sync::Arc;
@@ -28,6 +29,7 @@ pub use batch::{BatchFetcher, fetch_versions_with_registry};
 pub use client::{Conditional, DEFAULT_PER_PAGE, GitHubClient, Tagged};
 pub use graphql::{GITHUB_GRAPHQL_URL, GraphQLClient};
 pub use provider::{GitHubProvider, RestListing, RestValidators, Revalidation};
+pub use ref_resolution::GitHubMeasuredActionsRefResolutionRule;
 pub use types::*;
 
 /// Default GitHub API host

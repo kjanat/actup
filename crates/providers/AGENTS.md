@@ -5,13 +5,13 @@ Shared utility layer between `actup-core` and individual provider crates
 
 ## Module Map
 
-| Module          | Purpose                                         | Key Types                                           |
-| --------------- | ----------------------------------------------- | --------------------------------------------------- |
-| `action_yml.rs` | Parse action.yml/action.yaml files              | `RawActionYml`, `parse_action_yml`                  |
-| `tags.rs`       | Common tag processing across providers          | `TagLike` trait, `process_tags`                     |
-| `ls_refs.rs`    | List remote tags and branches over git protocol | `list_refs`, `RemoteRefs`, `RemoteTag`, `RepoLabel` |
-| `client.rs`     | Shared HTTP client constants                    | `DEFAULT_MAX_RETRIES`, `MAX_PER_PAGE`               |
-| `lib.rs`        | Re-exports and the loaded-filename helper       | `filename_label`                                    |
+| Module          | Purpose                                                         | Key Types                                           |
+| --------------- | --------------------------------------------------------------- | --------------------------------------------------- |
+| `action_yml.rs` | Parse action.yml/action.yaml files                              | `RawActionYml`, `parse_action_yml`                  |
+| `tags.rs`       | Common tag processing across providers                          | `TagLike` trait, `process_tags`                     |
+| `ls_refs.rs`    | List every remote ref over git protocol, minus skipped prefixes | `list_refs`, `RemoteRefs`, `RemoteTag`, `RepoLabel` |
+| `client.rs`     | Shared HTTP client constants                                    | `DEFAULT_MAX_RETRIES`, `MAX_PER_PAGE`               |
+| `lib.rs`        | Re-exports and the loaded-filename helper                       | `filename_label`                                    |
 
 ## Where to Look
 

@@ -7,14 +7,15 @@ system.
 
 ## Module Map
 
-| Module        | Purpose                                | Key Types                         |
-| ------------- | -------------------------------------- | --------------------------------- |
-| `lib.rs`      | `REGISTRATION` static + `create` fn    | `REGISTRATION`, preset for GH/GHE |
-| `provider.rs` | `Provider` trait implementation        | `GitHubProvider`                  |
-| `client.rs`   | HTTP client, auth, rate limit handling | `GitHubClient`, response parsing  |
-| `graphql.rs`  | GraphQL queries for batch fetching     | `BatchQuery`, tag fetching        |
-| `batch.rs`    | Multi-repo batching orchestration      | `BatchFetcher`, parallelism       |
-| `types.rs`    | GitHub API response types              | `GitHubTag`, `GitHubRepo`, etc.   |
+| Module              | Purpose                                  | Key Types                                |
+| ------------------- | ---------------------------------------- | ---------------------------------------- |
+| `lib.rs`            | `REGISTRATION` static + `create` fn      | `REGISTRATION`, preset for GH/GHE        |
+| `provider.rs`       | `Provider` trait implementation          | `GitHubProvider`                         |
+| `ref_resolution.rs` | GitHub.com ref selection via `commitish` | `GitHubMeasuredActionsRefResolutionRule` |
+| `client.rs`         | HTTP client, auth, rate limit handling   | `GitHubClient`, response parsing         |
+| `graphql.rs`        | GraphQL queries for batch fetching       | `BatchQuery`, tag fetching               |
+| `batch.rs`          | Multi-repo batching orchestration        | `BatchFetcher`, parallelism              |
+| `types.rs`          | GitHub API response types                | `GitHubTag`, `GitHubRepo`, etc.          |
 
 ## Where to Look
 

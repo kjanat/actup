@@ -2,10 +2,10 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use actup_core::{Error, Result, error, version};
-use bstr::{BString, ByteSlice};
+use actup_core::{Error, Result, error, ref_resolution::RefListingCompleteness, version};
+use bstr::ByteSlice;
 use gix_features::progress::Discard;
-use gix_protocol::{LsRefsCommand, handshake::Ref, ls_refs::RefPrefixes};
+use gix_protocol::{LsRefsCommand, handshake::Ref};
 use gix_transport::{
     Protocol, Service,
     client::{Credentials, blocking_io::connect},
@@ -45,12 +45,15 @@ impl TagLike for RemoteTag {
     }
 }
 
-/// Every tag, branch and the default branch of a remote repository.
+/// Every ref of a remote repository except those under the skipped prefixes.
 #[derive(Debug, Clone, Default)]
 pub struct RemoteRefs {
     tags: Vec<RemoteTag>,
     branches: HashMap<String, String>,
+    tag_objects: HashMap<String, String>,
+    other_refs: HashMap<String, String>,
     default_branch: Option<version::BranchInfo>,
+    skipped_prefixes: Vec<String>,
 }
 
 impl RemoteRefs {
@@ -76,7 +79,7 @@ impl RemoteRefs {
             .or_else(|| self.branches.get(ref_name).map(String::as_str))
     }
 
-    /// Convert into a [`version::Set`] with branches and default branch attached.
+    /// Convert into a [`version::Set`] that lists every ref this listing holds.
     #[must_use]
     pub fn into_version_set(self) -> version::Set {
         let mut set = process_tags(self.tags);
@@ -84,12 +87,18 @@ impl RemoteRefs {
             set.set_default_branch(branch);
         }
         set.set_branches(self.branches);
-        set.set_listing(version::Listing::Complete);
+        set.set_tag_objects(self.tag_objects);
+        set.set_other_refs(self.other_refs);
+        set.set_ref_listing_completeness(if self.skipped_prefixes.is_empty() {
+            RefListingCompleteness::EveryRefIsListed
+        } else {
+            RefListingCompleteness::EveryRefIsListedExceptRefsStartingWith(self.skipped_prefixes)
+        });
         set
     }
 }
 
-/// List all tags and branches of a remote repository.
+/// List every ref of a remote repository, keeping none whose full name starts with one of `skipped_prefixes`.
 ///
 /// `token` authenticates as an HTTP basic-auth password, which is how GitHub,
 /// GitLab and Gitea all accept tokens over the git smart-HTTP transport.
@@ -99,16 +108,23 @@ impl RemoteRefs {
 /// Returns [`Error::Auth`] when the remote rejects the credentials,
 /// [`Error::NotFound`] when the repository does not exist, and
 /// [`Error::Network`] for any other transport failure.
-pub async fn list_refs(url: String, token: Option<String>, repo: RepoLabel) -> Result<RemoteRefs> {
+pub async fn list_refs(
+    url: String,
+    token: Option<String>,
+    repo: RepoLabel,
+    skipped_prefixes: &'static [&'static str],
+) -> Result<RemoteRefs> {
     debug!(url = %url, "listing refs over git protocol");
 
-    tokio::task::spawn_blocking(move || list_refs_blocking(&url, token.as_deref(), &repo))
-        .await
-        .map_err(|e| Error::Internal {
-            context: "ls-refs".into(),
-            message: "ref listing task failed".into(),
-            source: Some(Arc::new(e)),
-        })?
+    tokio::task::spawn_blocking(move || {
+        list_refs_blocking(&url, token.as_deref(), &repo, skipped_prefixes)
+    })
+    .await
+    .map_err(|e| Error::Internal {
+        context: "ls-refs".into(),
+        message: "ref listing task failed".into(),
+        source: Some(Arc::new(e)),
+    })?
 }
 
 /// Repository identity used to build structured errors.
@@ -131,7 +147,12 @@ impl RepoLabel {
     }
 }
 
-fn list_refs_blocking(url: &str, token: Option<&str>, repo: &RepoLabel) -> Result<RemoteRefs> {
+fn list_refs_blocking(
+    url: &str,
+    token: Option<&str>,
+    repo: &RepoLabel,
+    skipped_prefixes: &[&str],
+) -> Result<RemoteRefs> {
     let mut transport = connect::connect(
         url,
         connect::Options {
@@ -156,48 +177,41 @@ fn list_refs_blocking(url: &str, token: Option<&str>, repo: &RepoLabel) -> Resul
         .map_err(|e| transport_error(e, repo))?
         .capabilities;
 
-    let mut prefixes = RefPrefixes::new();
-    prefixes.extend([TAGS, HEADS, "HEAD"].into_iter().map(BString::from));
-
     let refs = LsRefsCommand::new(
-        Some(prefixes),
+        None,
         &capabilities,
         ("agent", Some(gix_protocol::agent(agent_name()))),
     )
     .invoke_blocking(&mut transport, &mut Discard, false)
     .map_err(|e| transport_error(e, repo))?;
 
-    Ok(collect(refs))
+    Ok(collect(refs, skipped_prefixes))
 }
 
 fn agent_name() -> String {
     format!("actup/{}", env!("CARGO_PKG_VERSION"))
 }
 
-fn collect(refs: Vec<Ref>) -> RemoteRefs {
-    let mut out = RemoteRefs::default();
+fn collect(refs: Vec<Ref>, skipped_prefixes: &[&str]) -> RemoteRefs {
+    let mut out = RemoteRefs {
+        skipped_prefixes: skipped_prefixes.iter().map(ToString::to_string).collect(),
+        ..RemoteRefs::default()
+    };
     let mut head_target: Option<String> = None;
     let mut head_sha: Option<String> = None;
 
     for r in refs {
-        match r {
-            // An annotated tag's ref points at the tag object; `object` is the commit it wraps.
+        let (full_ref_name, tag_object, object) = match r {
+            // An annotated tag's ref points at the tag object; `object` is the fully peeled object.
             Ref::Peeled {
                 full_ref_name,
+                tag,
                 object,
-                ..
-            }
-            | Ref::Direct {
+            } => (full_ref_name, Some(tag), object),
+            Ref::Direct {
                 full_ref_name,
                 object,
-            } => {
-                let name = full_ref_name.to_str_lossy();
-                if let Some(tag) = name.strip_prefix(TAGS) {
-                    out.tags.push(RemoteTag::new(tag, object.to_string()));
-                } else if let Some(branch) = name.strip_prefix(HEADS) {
-                    out.branches.insert(branch.to_string(), object.to_string());
-                }
-            }
+            } => (full_ref_name, None, object),
             Ref::Symbolic {
                 full_ref_name,
                 target,
@@ -208,6 +222,7 @@ fn collect(refs: Vec<Ref>) -> RemoteRefs {
                     head_target = Some(target.to_str_lossy().into_owned());
                     head_sha = Some(object.to_string());
                 }
+                continue;
             }
             Ref::Unborn {
                 full_ref_name,
@@ -216,10 +231,25 @@ fn collect(refs: Vec<Ref>) -> RemoteRefs {
                 if full_ref_name == "HEAD" {
                     head_target = Some(target.to_str_lossy().into_owned());
                 }
+                continue;
             }
+        };
+        let name = full_ref_name.to_str_lossy();
+        if skipped_prefixes.iter().any(|p| name.starts_with(p)) {
+            continue;
+        }
+        if let Some(tag_object) = tag_object {
+            out.tag_objects
+                .insert(name.to_string(), tag_object.to_string());
+        }
+        if let Some(tag) = name.strip_prefix(TAGS) {
+            out.tags.push(RemoteTag::new(tag, object.to_string()));
+        } else if let Some(branch) = name.strip_prefix(HEADS) {
+            out.branches.insert(branch.to_string(), object.to_string());
+        } else if name != "HEAD" {
+            out.other_refs.insert(name.to_string(), object.to_string());
         }
     }
-
     if let (Some(target), Some(sha)) = (head_target, head_sha) {
         let name = target.strip_prefix(HEADS).unwrap_or(&target).to_string();
         out.default_branch = Some(version::BranchInfo::new(name, sha));
@@ -302,11 +332,15 @@ mod tests {
             object: oid(0xbb),
         }];
 
-        let collected = collect(refs);
+        let collected = collect(refs, &[]);
 
         assert_eq!(collected.tags().len(), 1);
         assert_eq!(collected.tags()[0].name(), "v6.0.3");
         assert_eq!(collected.tags()[0].sha(), oid(0xbb).to_string());
+        assert_eq!(
+            collected.tag_objects.get("refs/tags/v6.0.3"),
+            Some(&oid(0xaa).to_string())
+        );
     }
 
     #[test]
@@ -324,7 +358,7 @@ mod tests {
             },
         ];
 
-        let collected = collect(refs);
+        let collected = collect(refs, &[]);
         let branch = collected
             .default_branch()
             .ok_or("`collected.default_branch()` is None")?;
@@ -353,7 +387,7 @@ mod tests {
             },
         ];
 
-        let collected = collect(refs);
+        let collected = collect(refs, &[]);
 
         assert_eq!(
             collected
@@ -392,7 +426,7 @@ mod tests {
             },
         ];
 
-        let set = collect(refs).into_version_set();
+        let set = collect(refs, &[]).into_version_set();
 
         assert!(set.has_exact_tag("v2"));
         assert_eq!(set.major_tags().len(), 1);
@@ -413,7 +447,56 @@ mod tests {
             set.other_tag_sha("cargo-hack"),
             Some(oid(0x02).to_string().as_str())
         );
-        assert_eq!(set.listing(), version::Listing::Complete);
+        assert_eq!(
+            set.ref_listing_completeness(),
+            &RefListingCompleteness::EveryRefIsListed
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_listing_keeps_tag_objects_and_other_refs_and_drops_skipped_refs() -> TestResult {
+        use actup_core::ref_resolution::{FullRefName, RefPresenceInSnapshot, RefTargetObjects};
+
+        let refs = vec![
+            Ref::Peeled {
+                full_ref_name: "refs/tags/v1.0.0".into(),
+                tag: oid(0xaa),
+                object: oid(0xbb),
+            },
+            Ref::Direct {
+                full_ref_name: "refs/remotes/origin/main".into(),
+                object: oid(0xcc),
+            },
+            Ref::Direct {
+                full_ref_name: "refs/pull/1/head".into(),
+                object: oid(0xdd),
+            },
+        ];
+
+        let set = collect(refs, &["refs/pull/"]).into_version_set();
+        let snapshot = set.ref_snapshot();
+        let full = |name: &str| FullRefName::new(name).ok_or("not a full ref name");
+
+        assert_eq!(
+            snapshot.presence_of(&FullRefName::tag("v1.0.0")),
+            RefPresenceInSnapshot::Present(&RefTargetObjects::annotated_tag(
+                oid(0xaa).to_string(),
+                oid(0xbb).to_string()
+            ))
+        );
+        assert_eq!(
+            snapshot.presence_of(&full("refs/remotes/origin/main")?),
+            RefPresenceInSnapshot::Present(&RefTargetObjects::commit(oid(0xcc).to_string()))
+        );
+        assert_eq!(
+            snapshot.presence_of(&full("refs/pull/1/head")?),
+            RefPresenceInSnapshot::Unknown
+        );
+        assert_eq!(
+            snapshot.presence_of(&full("refs/v1.0.0")?),
+            RefPresenceInSnapshot::Absent
+        );
         Ok(())
     }
 

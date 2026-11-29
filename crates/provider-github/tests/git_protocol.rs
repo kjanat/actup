@@ -100,7 +100,12 @@ fn assert_listed(set: &version::Set) {
         set.default_branch().map(|b| (b.name(), b.sha())),
         Some(("main", HEAD))
     );
-    assert_eq!(set.listing(), version::Listing::Complete);
+    assert_eq!(
+        set.ref_listing_completeness(),
+        &actup_core::ref_resolution::RefListingCompleteness::EveryRefIsListedExceptRefsStartingWith(
+            vec!["refs/pull/".into()]
+        )
+    );
 }
 
 fn provider_config(server: &MockServer) -> ProviderConfig {

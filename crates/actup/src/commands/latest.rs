@@ -8,7 +8,10 @@
 use std::sync::Arc;
 
 use actup_core::{
-    ActionRef, Config, FileCache, RefKind, check_ref_name, parse_action_path, provider,
+    ActionRef, Config, FileCache, check_ref_name, parse_action_path, provider,
+    ref_resolution::{
+        RefConsumerKind, RefNameResolutionRule, RefSelectionOutcome, select_ref_from_snapshot,
+    },
     sanitize_line,
     version::{self, Series},
 };
@@ -40,36 +43,79 @@ pub struct LookupResult {
     repo: String,
     /// The ref written after `@`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    constraint: Option<String>,
-    /// The full name of the ref `constraint` names, like `refs/heads/v2`.
+    requested_ref: Option<String>,
+    /// The ref the host runs for `requested_ref`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    resolved_ref: Option<String>,
-    /// The highest tag on the commit that `constraint` names.
+    selected_ref: Option<SelectedRefOutput>,
+    /// The commit the provider resolved `requested_ref` to, when the ref listing could not decide.
     #[serde(skip_serializing_if = "Option::is_none")]
-    resolved: Option<String>,
-    /// The commit that `constraint` names.
+    provider_lookup_after_incomplete_listing: Option<ProviderLookupOutput>,
+    /// Why no ref was selected for `requested_ref`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    resolved_sha: Option<String>,
-    /// The latest release in the `major.minor` of a semver `constraint`.
+    why_no_ref_was_selected: Option<String>,
+    /// Other refs git could match with `requested_ref`, which lose to `selected_ref`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    lower_priority_matching_refs: Vec<MatchingRefOutput>,
+    /// The latest release in the `major.minor` of a semver `requested_ref`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    latest_minor: Option<String>,
+    latest_release_in_same_minor: Option<ReleaseOutput>,
+    /// The latest release in the major of a semver `requested_ref`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    latest_minor_sha: Option<String>,
-    /// The latest release in the major of a semver `constraint`, else overall.
-    latest: String,
-    latest_sha: String,
+    latest_release_in_same_major: Option<ReleaseOutput>,
+    /// The latest release of the repository, without a semver `requested_ref`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    latest_release_overall: Option<ReleaseOutput>,
 }
 
-/// The commit a ref names, with the tag that names that commit.
-struct Resolved<'a> {
-    kind: RefKind,
-    sha: &'a str,
-    tag: Option<&'a version::Info>,
+/// The ref a host runs for the requested ref.
+#[derive(Serialize)]
+struct SelectedRefOutput {
+    /// The winning full ref name, absent when the request is a full commit SHA.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    matched_full_ref_name: Option<String>,
+    object_sha_the_ref_points_to: String,
+    commit_sha_after_peeling_tags: String,
+    /// The highest release tag on `commit_sha_after_peeling_tags`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    highest_release_tag_on_commit: Option<String>,
+}
+
+/// The commit a provider resolved the requested ref to, without naming the ref.
+#[derive(Serialize)]
+struct ProviderLookupOutput {
+    commit_sha: String,
+    /// The highest release tag on `commit_sha`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    highest_release_tag_on_commit: Option<String>,
+}
+
+/// A listed ref that the requested ref also matches.
+#[derive(Serialize)]
+struct MatchingRefOutput {
+    full_ref_name: String,
+    object_sha_the_ref_points_to: String,
+    commit_sha_after_peeling_tags: String,
+}
+
+/// A release tag and its commit.
+#[derive(Serialize)]
+struct ReleaseOutput {
+    release_tag: String,
+    commit_sha: String,
+}
+
+impl From<&version::Info> for ReleaseOutput {
+    fn from(info: &version::Info) -> Self {
+        Self {
+            release_tag: info.version().to_string(),
+            commit_sha: info.sha().to_string(),
+        }
+    }
 }
 
 /// What a lookup found in a [`version::Set`].
 struct Lookup<'a> {
-    resolved: Option<Resolved<'a>>,
+    selection: Option<RefSelectionOutcome>,
     latest_minor: Option<&'a version::Info>,
     latest: &'a version::Info,
 }
@@ -112,30 +158,51 @@ fn parse_action_query(input: &str) -> Option<ActionQuery> {
     })
 }
 
-/// Look up what `constraint` names and the latest releases it allows.
+/// Look up the ref `constraint` selects under `rule` and the latest releases it allows.
 ///
 /// Returns `None` when no release exists in the major of a semver
 /// `constraint`, or in the repository without one.
 fn lookup<'a>(
     versions: &'a version::Set,
-    constraint: Option<&'a str>,
+    action_ref: &ActionRef,
+    constraint: Option<&str>,
     prerelease: bool,
+    rule: &dyn RefNameResolutionRule,
 ) -> Option<Lookup<'a>> {
     let (minor, major) = series_of(constraint);
     let latest = versions.newest(major, prerelease)?;
     let latest_minor = minor.and_then(|minor| versions.newest(minor, prerelease));
-    let resolved = constraint
-        .and_then(|name| versions.commit_of(name))
-        .map(|(kind, sha)| Resolved {
-            kind,
-            sha,
-            tag: versions.tag_on(sha).map(Arc::as_ref),
-        });
+    let selection = constraint.map(|requested| {
+        select_ref_from_snapshot(
+            rule,
+            &action_ref.to_repo_id().without_subpath(),
+            RefConsumerKind::of(action_ref),
+            requested,
+            &versions.ref_snapshot(),
+        )
+    });
     Some(Lookup {
-        resolved,
+        selection,
         latest_minor: latest_minor.map(Arc::as_ref),
         latest,
     })
+}
+
+/// Why `outcome` selected no ref, or `None` when it did.
+fn why_no_ref_was_selected(outcome: &RefSelectionOutcome) -> Option<String> {
+    match outcome {
+        RefSelectionOutcome::Selected(_) => None,
+        RefSelectionOutcome::NoMatchingRefExists => Some("no matching ref exists".to_string()),
+        RefSelectionOutcome::SnapshotIsMissingRefNeededToDecide(name) => Some(format!(
+            "the ref listing does not show whether {name} exists"
+        )),
+        RefSelectionOutcome::SnapshotIsMissingObjectNeededToDecide(sha) => {
+            Some(format!("no listed ref names object {sha}"))
+        }
+        RefSelectionOutcome::RequestIsOutsideWhatThisRuleCovers { reason } => {
+            Some((*reason).to_string())
+        }
+    }
 }
 
 /// The label of a row for `series`, with the `v` prefix of `constraint`.
@@ -152,51 +219,76 @@ fn series_label(series: Series, constraint: Option<&str>) -> String {
     }
 }
 
-/// The full git name of the ref `name` of `kind`, or `None` for a commit SHA.
-fn full_ref_name(kind: RefKind, name: &str) -> Option<String> {
-    match kind {
-        RefKind::Tag => Some(format!("refs/tags/{name}")),
-        RefKind::Branch => Some(format!("refs/heads/{name}")),
-        RefKind::Sha => None,
-    }
-}
-
 /// One line of human lookup output.
 struct Row<'a> {
-    label: String,
+    label: &'a str,
     value: String,
     sha: Option<&'a str>,
-    tag: Option<&'a str>,
+    note: Option<&'a str>,
 }
 
-fn print_human<'r>(query: &ActionQuery, result: &'r LookupResult) {
-    let constraint = result.constraint.as_deref();
+fn print_human(query: &ActionQuery, result: &LookupResult) {
+    let constraint = result.requested_ref.as_deref();
     let (minor, major) = series_of(constraint);
+    let labels = (
+        minor.map(|minor| series_label(minor, constraint)),
+        series_label(major, constraint),
+    );
     let mut rows = Vec::new();
     if let Some(constraint) = constraint {
+        let selected = result.selected_ref.as_ref();
+        let looked_up = result.provider_lookup_after_incomplete_listing.as_ref();
+        let (value, sha, tag) = match (selected, looked_up) {
+            (Some(s), _) => (
+                s.matched_full_ref_name
+                    .clone()
+                    .unwrap_or_else(|| "commit".to_string()),
+                Some(s.commit_sha_after_peeling_tags.as_str()),
+                s.highest_release_tag_on_commit.as_deref(),
+            ),
+            (None, Some(l)) => (
+                "provider lookup".to_string(),
+                Some(l.commit_sha.as_str()),
+                l.highest_release_tag_on_commit.as_deref(),
+            ),
+            (None, None) => (
+                result.why_no_ref_was_selected.clone().unwrap_or_default(),
+                None,
+                None,
+            ),
+        };
         rows.push(Row {
-            label: constraint.to_string(),
-            value: match (&result.resolved_ref, &result.resolved_sha) {
-                (Some(name), _) => name.clone(),
-                (None, Some(_)) => "commit".to_string(),
-                (None, None) => "not found".to_string(),
-            },
-            sha: result.resolved_sha.as_deref(),
-            tag: result.resolved.as_deref().filter(|tag| *tag != constraint),
+            label: constraint,
+            value,
+            sha,
+            note: tag.filter(|tag| *tag != constraint),
+        });
+        for shadowed in &result.lower_priority_matching_refs {
+            rows.push(Row {
+                label: "",
+                value: shadowed.full_ref_name.clone(),
+                sha: Some(&shadowed.commit_sha_after_peeling_tags),
+                note: Some("lower priority"),
+            });
+        }
+    }
+    let minor_release = labels
+        .0
+        .as_deref()
+        .zip(result.latest_release_in_same_minor.as_ref());
+    let major_release = result
+        .latest_release_in_same_major
+        .as_ref()
+        .or(result.latest_release_overall.as_ref())
+        .map(|found| (labels.1.as_str(), found));
+    for (label, found) in minor_release.into_iter().chain(major_release) {
+        rows.push(Row {
+            label,
+            value: format!("refs/tags/{}", found.release_tag),
+            sha: Some(&found.commit_sha),
+            note: None,
         });
     }
-    let release = |series: Series, tag: &str, sha: &'r str| Row {
-        label: series_label(series, constraint),
-        value: format!("refs/tags/{tag}"),
-        sha: Some(sha),
-        tag: None,
-    };
-    if let (Some(minor), Some(tag), Some(sha)) =
-        (minor, &result.latest_minor, &result.latest_minor_sha)
-    {
-        rows.push(release(minor, tag, sha));
-    }
-    rows.push(release(major, &result.latest, &result.latest_sha));
 
     let header = query.constraint.as_ref().map_or_else(
         || format!("{}/{}", query.owner, query.repo),
@@ -216,25 +308,74 @@ fn print_human<'r>(query: &ActionQuery, result: &'r LookupResult) {
         .unwrap_or(0);
     let last = rows.len().saturating_sub(1);
     for (i, row) in rows.into_iter().enumerate() {
-        let label = sanitize_line(&row.label);
+        let label = sanitize_line(row.label);
         let value = sanitize_line(&row.value);
-        let tag = row
-            .tag
-            .map_or_default(|tag| format!("  {}", sanitize_line(tag)));
+        let note = row
+            .note
+            .map_or_default(|note| format!("  {}", sanitize_line(note)));
         match row.sha {
             Some(sha) if i == last => {
                 println!(
-                    "  {label:<label_width$}  {}  {}{tag}",
+                    "  {label:<label_width$}  {}  {}{note}",
                     format!("{value:<width$}").green(),
                     sha.dimmed()
                 );
             }
             Some(sha) => println!(
-                "  {label:<label_width$}  {value:<width$}  {}{tag}",
+                "  {label:<label_width$}  {value:<width$}  {}{note}",
                 sha.dimmed()
             ),
             None => println!("  {label:<label_width$}  {}", value.yellow()),
         }
+    }
+}
+
+/// Describe `found` for output.
+fn lookup_result(
+    provider: &dyn provider::Provider,
+    query: &ActionQuery,
+    versions: &version::Set,
+    found: &Lookup<'_>,
+) -> LookupResult {
+    let selected = found
+        .selection
+        .as_ref()
+        .and_then(RefSelectionOutcome::selected);
+    let semver = series_of(query.constraint.as_deref()).1 != Series::All;
+    LookupResult {
+        host: provider.host().to_string(),
+        provider: provider.kind().to_string(),
+        owner: query.owner.clone(),
+        repo: query.repo.clone(),
+        requested_ref: query.constraint.clone(),
+        selected_ref: selected.map(|s| SelectedRefOutput {
+            matched_full_ref_name: s.matched_full_ref_name().map(ToString::to_string),
+            object_sha_the_ref_points_to: s
+                .target_objects()
+                .object_sha_the_ref_points_to()
+                .to_string(),
+            commit_sha_after_peeling_tags: s.commit_sha().to_string(),
+            highest_release_tag_on_commit: versions
+                .tag_on(s.commit_sha())
+                .map(|t| t.version().to_string()),
+        }),
+        provider_lookup_after_incomplete_listing: None,
+        why_no_ref_was_selected: found.selection.as_ref().and_then(why_no_ref_was_selected),
+        lower_priority_matching_refs: selected.map_or_else(Vec::new, |s| {
+            s.lower_priority_matching_refs()
+                .iter()
+                .map(|(name, target)| MatchingRefOutput {
+                    full_ref_name: name.to_string(),
+                    object_sha_the_ref_points_to: target.object_sha_the_ref_points_to().to_string(),
+                    commit_sha_after_peeling_tags: target
+                        .commit_sha_after_peeling_tags()
+                        .to_string(),
+                })
+                .collect()
+        }),
+        latest_release_in_same_minor: found.latest_minor.map(ReleaseOutput::from),
+        latest_release_in_same_major: semver.then(|| ReleaseOutput::from(found.latest)),
+        latest_release_overall: (!semver).then(|| ReleaseOutput::from(found.latest)),
     }
 }
 
@@ -288,7 +429,13 @@ pub async fn run(
     };
 
     let prerelease = config.policy_for(&action_ref).prerelease;
-    let Some(found) = lookup(versions, query.constraint.as_deref(), prerelease) else {
+    let Some(found) = lookup(
+        versions,
+        &action_ref,
+        query.constraint.as_deref(),
+        prerelease,
+        provider.ref_name_resolution_rule(),
+    ) else {
         let context = query
             .constraint
             .as_ref()
@@ -301,29 +448,33 @@ pub async fn run(
         return CliExitCode::UserError;
     };
 
-    let result = LookupResult {
-        host: provider.host().to_string(),
-        provider: provider.kind().to_string(),
-        owner: query.owner.clone(),
-        repo: query.repo.clone(),
-        constraint: query.constraint.clone(),
-        resolved: found
-            .resolved
-            .as_ref()
-            .and_then(|r| r.tag)
-            .map(|t| t.version().to_string()),
-        resolved_ref: found.resolved.as_ref().and_then(|r| {
-            query
-                .constraint
-                .as_deref()
-                .and_then(|name| full_ref_name(r.kind, name))
-        }),
-        resolved_sha: found.resolved.as_ref().map(|r| r.sha.to_string()),
-        latest_minor: found.latest_minor.map(|t| t.version().to_string()),
-        latest_minor_sha: found.latest_minor.map(|t| t.sha().to_string()),
-        latest: found.latest.version().to_string(),
-        latest_sha: found.latest.sha().to_string(),
-    };
+    let mut result = lookup_result(provider, &query, versions, &found);
+    if let (Some(requested), Some(outcome)) = (query.constraint.as_deref(), &found.selection)
+        && matches!(
+            outcome,
+            RefSelectionOutcome::SnapshotIsMissingRefNeededToDecide(_)
+                | RefSelectionOutcome::SnapshotIsMissingObjectNeededToDecide(_)
+        )
+    {
+        match provider.resolve_ref_to_sha(&repo_id, requested).await {
+            Ok(sha) => {
+                result.why_no_ref_was_selected = None;
+                result.provider_lookup_after_incomplete_listing = Some(ProviderLookupOutput {
+                    highest_release_tag_on_commit: versions
+                        .tag_on(sha.as_str())
+                        .map(|t| t.version().to_string()),
+                    commit_sha: sha.to_string(),
+                });
+            }
+            Err(e) if e.is_environment_error() => {
+                result.why_no_ref_was_selected = Some(actup_core::error::chain(&e));
+            }
+            Err(_) => {
+                result.why_no_ref_was_selected =
+                    Some("the provider found no matching ref".to_string());
+            }
+        }
+    }
 
     match args.format {
         OutputFormat::Human => print_human(&query, &result),
@@ -342,6 +493,11 @@ pub async fn run(
 
 #[cfg(test)]
 mod tests {
+    use actup_core::{
+        RefKind,
+        ref_resolution::{PlainGitTagsBeforeBranchesRule, RefListingCompleteness},
+    };
+
     use super::*;
 
     #[test]
@@ -533,24 +689,42 @@ mod tests {
             "main".to_string(),
             "head".to_string(),
         )]));
+        set.set_ref_listing_completeness(RefListingCompleteness::EveryRefIsListed);
         set
     }
 
+    fn look<'a>(
+        versions: &'a version::Set,
+        constraint: Option<&str>,
+        prerelease: bool,
+    ) -> Option<Lookup<'a>> {
+        let action_ref = ActionRef::simple("anchore", "sbom-action", constraint.unwrap_or("v0"));
+        lookup(
+            versions,
+            &action_ref,
+            constraint,
+            prerelease,
+            &PlainGitTagsBeforeBranchesRule,
+        )
+    }
+
     type Found<'a> = (
-        Option<(RefKind, &'a str)>,
-        Option<&'a str>,
+        Option<(Option<RefKind>, String)>,
+        Option<String>,
         Option<&'a str>,
         &'a str,
     );
 
-    fn row<'a>(found: &Lookup<'a>) -> Found<'a> {
+    fn row<'a>(versions: &version::Set, found: &Lookup<'a>) -> Found<'a> {
+        let selected = found
+            .selection
+            .as_ref()
+            .and_then(RefSelectionOutcome::selected);
         (
-            found.resolved.as_ref().map(|r| (r.kind, r.sha)),
-            found
-                .resolved
-                .as_ref()
-                .and_then(|r| r.tag)
-                .map(|t| t.version().as_str()),
+            selected.map(|s| (s.ref_kind(), s.commit_sha().to_string())),
+            selected
+                .and_then(|s| versions.tag_on(s.commit_sha()))
+                .map(|t| t.version().to_string()),
             found.latest_minor.map(|t| t.version().as_str()),
             found.latest.version().as_str(),
         )
@@ -559,47 +733,36 @@ mod tests {
     #[test]
     fn lookup_reports_the_commit_a_ref_names_and_the_releases_after_it() {
         let set = sbom_action();
+        let tag = |sha: &str| Some((Some(RefKind::Tag), sha.to_string()));
+        let named = |tag: &str| Some(tag.to_string());
         for (constraint, expected) in [
             (None, (None, None, None, "v0.24.4")),
-            (
-                Some("v0"),
-                (
-                    Some((RefKind::Tag, "c240")),
-                    Some("v0.24.0"),
-                    None,
-                    "v0.24.4",
-                ),
-            ),
+            (Some("v0"), (tag("c240"), named("v0.24.0"), None, "v0.24.4")),
             (Some("v0.23"), (None, None, Some("v0.23.1"), "v0.24.4")),
             (
                 Some("v0.24.1"),
-                (
-                    Some((RefKind::Tag, "c241")),
-                    Some("v0.24.1"),
-                    Some("v0.24.4"),
-                    "v0.24.4",
-                ),
+                (tag("c241"), named("v0.24.1"), Some("v0.24.4"), "v0.24.4"),
             ),
             (
                 Some("v0.24.4"),
-                (
-                    Some((RefKind::Tag, "c244")),
-                    Some("v0.24.4"),
-                    Some("v0.24.4"),
-                    "v0.24.4",
-                ),
+                (tag("c244"), named("v0.24.4"), Some("v0.24.4"), "v0.24.4"),
             ),
             (Some("v0.24.9"), (None, None, Some("v0.24.4"), "v0.24.4")),
             (Some("v0.26.0"), (None, None, None, "v0.24.4")),
             (
                 Some("main"),
-                (Some((RefKind::Branch, "head")), None, None, "v0.24.4"),
+                (
+                    Some((Some(RefKind::Branch), "head".to_string())),
+                    None,
+                    None,
+                    "v0.24.4",
+                ),
             ),
         ] {
-            let Some(found) = lookup(&set, constraint, false) else {
+            let Some(found) = look(&set, constraint, false) else {
                 panic!("expected a lookup for {constraint:?}");
             };
-            assert_eq!(row(&found), expected, "{constraint:?}");
+            assert_eq!(row(&set, &found), expected, "{constraint:?}");
         }
     }
 
@@ -607,12 +770,12 @@ mod tests {
     fn lookup_names_the_release_of_a_pinned_sha() -> Result<(), Box<dyn std::error::Error>> {
         let sha = "a".repeat(40);
         let set = version::Set::from_tags([("v2.1.0".to_string(), sha.clone())]);
-        let found = lookup(&set, Some(&sha), false).ok_or("no lookup")?;
+        let found = look(&set, Some(&sha), false).ok_or("no lookup")?;
         assert_eq!(
-            row(&found),
+            row(&set, &found),
             (
-                Some((RefKind::Sha, sha.as_str())),
-                Some("v2.1.0"),
+                Some((Some(RefKind::Sha), sha)),
+                Some("v2.1.0".to_string()),
                 None,
                 "v2.1.0"
             )
@@ -624,10 +787,69 @@ mod tests {
     fn lookup_counts_prereleases_when_the_policy_allows_them()
     -> Result<(), Box<dyn std::error::Error>> {
         let set = sbom_action();
-        let found = lookup(&set, Some("v0.25"), true).ok_or("no lookup")?;
+        let found = look(&set, Some("v0.25"), true).ok_or("no lookup")?;
         assert_eq!(
-            row(&found),
+            row(&set, &found),
             (None, None, Some("v0.25.0-rc.1"), "v0.25.0-rc.1")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn lookup_reports_a_branch_that_loses_to_a_tag_of_the_same_name()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut set = sbom_action();
+        set.set_branches(std::collections::HashMap::from([(
+            "v0".to_string(),
+            "c999".to_string(),
+        )]));
+        let found = look(&set, Some("v0"), false).ok_or("no lookup")?;
+        let selected = found
+            .selection
+            .as_ref()
+            .and_then(RefSelectionOutcome::selected)
+            .ok_or("v0 selected nothing")?;
+        assert_eq!(selected.commit_sha(), "c240");
+        assert_eq!(
+            selected.lower_priority_matching_refs(),
+            [(
+                actup_core::ref_resolution::FullRefName::branch("v0"),
+                actup_core::ref_resolution::RefTargetObjects::commit("c999")
+            )]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn why_no_ref_was_selected_names_the_missing_evidence() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let set = sbom_action();
+        let found = look(&set, Some("v0.24.9"), false).ok_or("no lookup")?;
+        let outcome = found.selection.as_ref().ok_or("no selection")?;
+        assert_eq!(
+            why_no_ref_was_selected(outcome).as_deref(),
+            Some("no matching ref exists")
+        );
+
+        let partial = version::Set::from_tags([("v1.0.0".to_string(), "c100".to_string())]);
+        let found = look(&partial, Some("main"), false).ok_or("no lookup")?;
+        let outcome = found.selection.as_ref().ok_or("no selection")?;
+        assert_eq!(
+            why_no_ref_was_selected(outcome).as_deref(),
+            Some("the ref listing does not show whether refs/tags/main exists")
+        );
+        assert_eq!(
+            why_no_ref_was_selected(&RefSelectionOutcome::SnapshotIsMissingObjectNeededToDecide(
+                "a".repeat(40)
+            )),
+            Some(format!("no listed ref names object {}", "a".repeat(40)))
+        );
+        assert_eq!(
+            why_no_ref_was_selected(&RefSelectionOutcome::RequestIsOutsideWhatThisRuleCovers {
+                reason: "r"
+            })
+            .as_deref(),
+            Some("r")
         );
         Ok(())
     }
@@ -646,21 +868,8 @@ mod tests {
     }
 
     #[test]
-    fn full_ref_name_spells_the_git_name_of_a_tag_or_branch() {
-        assert_eq!(
-            full_ref_name(RefKind::Tag, "v0").as_deref(),
-            Some("refs/tags/v0")
-        );
-        assert_eq!(
-            full_ref_name(RefKind::Branch, "v2").as_deref(),
-            Some("refs/heads/v2")
-        );
-        assert_eq!(full_ref_name(RefKind::Sha, &"a".repeat(40)), None);
-    }
-
-    #[test]
     fn lookup_finds_nothing_outside_every_major() {
-        assert!(lookup(&sbom_action(), Some("v99"), false).is_none());
-        assert!(lookup(&version::Set::new(), None, false).is_none());
+        assert!(look(&sbom_action(), Some("v99"), false).is_none());
+        assert!(look(&version::Set::new(), None, false).is_none());
     }
 }

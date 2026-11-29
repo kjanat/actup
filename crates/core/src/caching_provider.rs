@@ -299,6 +299,10 @@ impl<P: Provider> Provider for CachingProvider<P> {
         self.inner.cache_namespace()
     }
 
+    fn ref_name_resolution_rule(&self) -> &dyn crate::ref_resolution::RefNameResolutionRule {
+        self.inner.ref_name_resolution_rule()
+    }
+
     fn get_versions(&self, repo: &ActionRepoId) -> BoxFuture<'_, Result<version::Set>> {
         let repo = repo_cache_key(repo);
 

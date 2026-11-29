@@ -15,6 +15,7 @@ Provider-neutral engine. No GitHub/GitLab/Gitea specifics allowed here.
 | `atomic_write`     | Crash-safe file replacement inside a root (native only)   | `write_atomic`, `rewrite_atomic`, `resolve_within`     |
 | `provider`         | Provider trait (host-agnostic interface) and registry     | `Provider`, `Kind`, `Registry`                         |
 | `caching_provider` | In-memory dedup wrapper around `Provider`                 | `CachingProvider`, `Retention`                         |
+| `ref_resolution`   | Select the ref a requested ref names, per host rule       | `RefNameResolutionRule`, `RepositoryRefSnapshot`       |
 | `fetch`            | Progress reporting for batched version fetches            | `Progress`, `Outcome`, `Silent`                        |
 | `version`          | Semver parsing, version sets, comparison                  | `Version`, `Set`, `Info`, `BranchInfo`                 |
 | `policy`           | Update policy, pin style, tracking, branch handling       | `Update`, `Style`, `Track`, `Branch`                   |

@@ -9,6 +9,7 @@ use actup_core::{
     encode_segment,
     error::Result,
     provider::{self, ActionYml, Provider, RepoSummary, Search, Sha40},
+    ref_resolution::{PlainGitTagsBeforeBranchesRule, RefNameResolutionRule},
     version,
 };
 use actup_providers::{RepoLabel, filename_label, list_refs, parse_action_yml, process_tags};
@@ -16,9 +17,13 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use tracing::{debug, warn};
 
 use crate::{
+    GitHubMeasuredActionsRefResolutionRule,
     client::{Conditional, GitHubClient, Tagged},
     types::{GitHubBranch, GitHubRepo, GitHubTag},
 };
+
+/// GitHub advertises two refs per pull request below this prefix.
+const PULL_REQUEST_REFS: &[&str] = &["refs/pull/"];
 
 const TAGS_ETAG: &str = "github.tags";
 const REPO_ETAG: &str = "github.repo";
@@ -153,7 +158,7 @@ impl GitHubProvider {
         ))
     }
 
-    /// Fetch every tag and the default branch over the git wire protocol.
+    /// Fetch every ref except pull request refs over the git wire protocol.
     ///
     /// # Errors
     ///
@@ -161,7 +166,13 @@ impl GitHubProvider {
     /// does not exist.
     pub async fn versions_via_git(&self, repo: &ActionRepoId) -> Result<version::Set> {
         let label = RepoLabel::new(repo.owner(), repo.repo(), Some(self.host.clone()));
-        let refs = list_refs(self.clone_url(repo)?, self.token.clone(), label).await?;
+        let refs = list_refs(
+            self.clone_url(repo)?,
+            self.token.clone(),
+            label,
+            PULL_REQUEST_REFS,
+        )
+        .await?;
 
         debug!(
             owner = %repo.owner(),
@@ -307,6 +318,14 @@ impl Provider for GitHubProvider {
 
     fn host(&self) -> &str {
         &self.host
+    }
+
+    fn ref_name_resolution_rule(&self) -> &dyn RefNameResolutionRule {
+        if self.host == crate::GITHUB_HOST {
+            &GitHubMeasuredActionsRefResolutionRule
+        } else {
+            &PlainGitTagsBeforeBranchesRule
+        }
     }
 
     fn get_versions(&self, repo: &ActionRepoId) -> BoxFuture<'_, Result<version::Set>> {

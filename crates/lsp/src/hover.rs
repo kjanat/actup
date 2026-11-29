@@ -13,6 +13,10 @@ use actup_core::{
     ActionRef, Clock, Config, SourceFormat,
     cache::Staleness,
     check_action_with_comment, clock, parse_uses, provider,
+    ref_resolution::{
+        PlainGitTagsBeforeBranchesRule, RefConsumerKind, RefNameResolutionRule,
+        RefSelectionOutcome, SelectedRef, select_ref_from_snapshot,
+    },
     resolution::{CheckResult, CheckStatus, RefKind},
     version,
 };
@@ -405,14 +409,31 @@ fn short_sha(sha: &str) -> &str {
 }
 
 /// Show the ref with the release and commit it names, as in `` `v0` = `v0.24.0` (`e22c389`) ``.
-fn current_cell(action_ref: &ActionRef, versions: Option<&version::Set>) -> String {
+fn current_cell(
+    action_ref: &ActionRef,
+    versions: Option<&version::Set>,
+    rule: &dyn RefNameResolutionRule,
+) -> String {
     let name = action_ref.ref_str();
     let shown = if action_ref.is_sha() {
         short_sha(name)
     } else {
         name
     };
-    let Some((_, sha)) = versions.and_then(|v| v.commit_of(name)) else {
+    let selection = versions.map(|v| {
+        select_ref_from_snapshot(
+            rule,
+            &action_ref.to_repo_id().without_subpath(),
+            RefConsumerKind::of(action_ref),
+            name,
+            &v.ref_snapshot(),
+        )
+    });
+    let Some(sha) = selection
+        .as_ref()
+        .and_then(RefSelectionOutcome::selected)
+        .map(SelectedRef::commit_sha)
+    else {
         return format!("`{shown}`");
     };
     let commit = if action_ref.is_sha() {
@@ -437,6 +458,7 @@ fn build_hover_content(
     versions: Option<&version::Set>,
     default_host: Option<&str>,
     stale: Option<Staleness>,
+    rule: &dyn RefNameResolutionRule,
 ) -> String {
     let mut md = String::with_capacity(512);
 
@@ -472,7 +494,7 @@ fn build_hover_content(
     let _ = writeln!(
         md,
         "| **Current** | {} |",
-        current_cell(action_ref, versions)
+        current_cell(action_ref, versions, rule)
     );
 
     if let Some(latest) = versions.and_then(version::Set::latest) {
@@ -559,6 +581,12 @@ pub async fn compute_hover(
         ctx.config.cache.ttl,
     )
     .await;
+    let rule = ctx
+        .registry
+        .find_for_repo(&repo_id)
+        .map_or::<&dyn RefNameResolutionRule, _>(&PlainGitTagsBeforeBranchesRule, |provider| {
+            provider.ref_name_resolution_rule()
+        });
     let mut content = build_hover_content(
         &located.action_ref,
         meta.as_deref(),
@@ -566,6 +594,7 @@ pub async fn compute_hover(
         versions.as_ref(),
         ctx.registry.default_host(),
         versions.as_ref().and_then(version::Set::stale),
+        rule,
     );
     if let Some(note) = archived_note(&located.action_ref, &repo_id, ctx).await {
         content.insert_str(0, &format!("**Warning:** {note}\n\n"));
@@ -915,8 +944,15 @@ mod tests {
         );
         let result = CheckResult::new(action_ref.clone(), CheckStatus::UpToDate);
 
-        let content =
-            build_hover_content(&action_ref, None, &result, None, Some("github.com"), None);
+        let content = build_hover_content(
+            &action_ref,
+            None,
+            &result,
+            None,
+            Some("github.com"),
+            None,
+            &PlainGitTagsBeforeBranchesRule,
+        );
 
         assert!(
             content.contains("\n[View on gitlab.com](https://gitlab.com/group/project)\n"),
@@ -1167,6 +1203,7 @@ mod tests {
             Some(&versions),
             Some("github.com"),
             None,
+            &PlainGitTagsBeforeBranchesRule,
         );
 
         assert!(content.contains("### Checkout"));
@@ -1187,8 +1224,15 @@ mod tests {
         let action_ref = ActionRef::simple("actions", "setup-node", "v4");
         let result = CheckResult::new(action_ref.clone(), CheckStatus::UpToDate);
 
-        let content =
-            build_hover_content(&action_ref, None, &result, None, Some("github.com"), None);
+        let content = build_hover_content(
+            &action_ref,
+            None,
+            &result,
+            None,
+            Some("github.com"),
+            None,
+            &PlainGitTagsBeforeBranchesRule,
+        );
 
         // Falls back to owner/repo as header.
         assert!(content.contains("### actions/setup-node"));
@@ -1224,6 +1268,7 @@ mod tests {
             Some(&versions),
             Some("github.com"),
             None,
+            &PlainGitTagsBeforeBranchesRule,
         );
 
         assert!(
@@ -1247,10 +1292,20 @@ mod tests {
             ("v0.24.9", "`v0.24.9`"),
         ] {
             let action_ref = ActionRef::simple("anchore", "sbom-action", reference);
-            assert_eq!(current_cell(&action_ref, Some(&versions)), expected);
+            assert_eq!(
+                current_cell(
+                    &action_ref,
+                    Some(&versions),
+                    &PlainGitTagsBeforeBranchesRule
+                ),
+                expected
+            );
         }
         let action_ref = ActionRef::simple("anchore", "sbom-action", "v0.24.1");
-        assert_eq!(current_cell(&action_ref, None), "`v0.24.1`");
+        assert_eq!(
+            current_cell(&action_ref, None, &PlainGitTagsBeforeBranchesRule),
+            "`v0.24.1`"
+        );
     }
 
     #[test]
@@ -1268,6 +1323,9 @@ mod tests {
             "v1".to_string(),
             DUMMY_SHA.to_string(),
         )]));
+        versions.set_ref_listing_completeness(
+            actup_core::ref_resolution::RefListingCompleteness::EveryRefIsListed,
+        );
         let config = actup_core::Config {
             policy: actup_core::config::Policy {
                 branch: actup_core::policy::Branch::Update,
@@ -1277,8 +1335,15 @@ mod tests {
         };
         let result = actup_core::check_action(&action_ref, &versions, &config);
 
-        let content =
-            build_hover_content(&action_ref, None, &result, None, Some("github.com"), None);
+        let content = build_hover_content(
+            &action_ref,
+            None,
+            &result,
+            None,
+            Some("github.com"),
+            None,
+            &PlainGitTagsBeforeBranchesRule,
+        );
 
         assert!(
             content.contains("**Pin available**, same commit: branch `v1` = v1.0.5 (`abc1234`)"),
@@ -1310,8 +1375,15 @@ mod tests {
         };
         let result = actup_core::check_action(&action_ref, &versions, &config);
 
-        let content =
-            build_hover_content(&action_ref, None, &result, None, Some("github.com"), None);
+        let content = build_hover_content(
+            &action_ref,
+            None,
+            &result,
+            None,
+            Some("github.com"),
+            None,
+            &PlainGitTagsBeforeBranchesRule,
+        );
 
         assert!(
             content.contains("**Same commit**: tag `v1.0.5` = v1 (`abc1234`)"),
@@ -1701,6 +1773,7 @@ mod tests {
             None,
             Some("github.com"),
             None,
+            &PlainGitTagsBeforeBranchesRule,
         );
         assert!(!fresh.contains("Stale"), "{fresh}");
         Ok(())
@@ -1896,6 +1969,7 @@ mod tests {
             None,
             Some("github.com"),
             None,
+            &PlainGitTagsBeforeBranchesRule,
         );
         assert!(content.contains("### test/action"));
         assert!(content.contains("Up to date"));

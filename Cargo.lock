@@ -117,6 +117,7 @@ dependencies = [
  "actup-core",
  "actup-providers",
  "base64 0.23.1",
+ "commitish",
  "futures",
  "reqwest",
  "serde",
@@ -508,6 +509,14 @@ checksum = "4356eba6976435498d05a311ee9fc486da3bc81c200d3f0d7dd9703b41913f92"
 dependencies = [
  "bytes",
  "memchr",
+]
+
+[[package]]
+name = "commitish"
+version = "0.1.0"
+source = "git+https://github.com/kjanat/commitish?rev=fbc1d53d53c3d98efdb39314531002b082bae318#fbc1d53d53c3d98efdb39314531002b082bae318"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

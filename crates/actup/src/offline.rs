@@ -41,6 +41,10 @@ impl Provider for Offline {
         self.0.cache_namespace()
     }
 
+    fn ref_name_resolution_rule(&self) -> &dyn actup_core::ref_resolution::RefNameResolutionRule {
+        self.0.ref_name_resolution_rule()
+    }
+
     fn get_versions(&self, repo: &ActionRepoId) -> BoxFuture<'_, actup_core::Result<version::Set>> {
         miss("version lookup", repo)
     }
@@ -88,9 +92,29 @@ mod tests {
 
     struct Unreachable;
 
+    struct NothingMatches;
+
+    impl actup_core::ref_resolution::RefNameResolutionRule for NothingMatches {
+        fn select_ref_from_snapshot(
+            &self,
+            _repository: &ActionRepoId,
+            _consumer_kind: actup_core::ref_resolution::RefConsumerKind,
+            _requested_ref: &str,
+            _snapshot: &actup_core::ref_resolution::RepositoryRefSnapshot,
+        ) -> actup_core::ref_resolution::RefSelectionOutcome {
+            actup_core::ref_resolution::RefSelectionOutcome::NoMatchingRefExists
+        }
+    }
+
     impl Provider for Unreachable {
         fn kind(&self) -> Kind {
             Kind::GitHub
+        }
+
+        fn ref_name_resolution_rule(
+            &self,
+        ) -> &dyn actup_core::ref_resolution::RefNameResolutionRule {
+            &NothingMatches
         }
 
         fn host(&self) -> &'static str {
@@ -144,6 +168,15 @@ mod tests {
         assert_eq!(offline.host(), "github.com");
         assert_eq!(offline.cache_namespace(), "github");
         assert!(!offline.supports_batch_fetch());
+        assert_eq!(
+            offline.ref_name_resolution_rule().select_ref_from_snapshot(
+                &repo,
+                actup_core::ref_resolution::RefConsumerKind::StepLevelAction,
+                "v1",
+                &actup_core::ref_resolution::RepositoryRefSnapshot::default(),
+            ),
+            actup_core::ref_resolution::RefSelectionOutcome::NoMatchingRefExists
+        );
         let errors = [
             offline.get_versions(&repo).await.err(),
             offline.resolve_ref_to_sha(&repo, "v1").await.err(),
@@ -180,7 +213,9 @@ mod tests {
             std::collections::HashMap::new(),
             Some(tag),
         );
-        versions.set_listing(version::Listing::Complete);
+        versions.set_ref_listing_completeness(
+            actup_core::ref_resolution::RefListingCompleteness::EveryRefIsListed,
+        );
         cache
             .set(
                 &ActionRepoId::simple("o", "cached").cache_key("github", "github.com"),

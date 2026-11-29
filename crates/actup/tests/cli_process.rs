@@ -57,6 +57,15 @@ async fn remote() -> MockServer {
             .await;
     }
     Mock::given(method("GET"))
+        .and(path("/repos/o/tagged/git/ref/tags/flaky"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "0")
+                .set_body_json(serde_json::json!({ "message": "rate limited" })),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
         .and(path("/repos/o/limited/tags"))
         .respond_with(
             ResponseTemplate::new(429)
@@ -161,13 +170,13 @@ async fn latest_prints_exact_versions_and_unmatched_constraints() -> TestResult 
         (
             "o/tagged@v2.3",
             format!(
-                "o/tagged@v2.3\n  v2.3    not found\n  v2.3.x  refs/tags/v2.3.0  {NEW}\n  v2.x.x  refs/tags/v2.3.0  {NEW}\n"
+                "o/tagged@v2.3\n  v2.3    the provider found no matching ref\n  v2.3.x  refs/tags/v2.3.0  {NEW}\n  v2.x.x  refs/tags/v2.3.0  {NEW}\n"
             ),
         ),
         (
             "o/tagged@main",
             format!(
-                "o/tagged@main\n  main    refs/heads/main   {HEAD}\n  latest  refs/tags/v2.3.0  {NEW}\n"
+                "o/tagged@main\n  main    provider lookup   {HEAD}\n  latest  refs/tags/v2.3.0  {NEW}\n"
             ),
         ),
         (
@@ -182,6 +191,15 @@ async fn latest_prints_exact_versions_and_unmatched_constraints() -> TestResult 
         assert_eq!(stdout(&output)?, expected);
     }
 
+    let output = repo.run(&["o/tagged@flaky"]).await?;
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        stdout(&output)?,
+        format!(
+            "o/tagged@flaky\n  flaky   rate limited by github, retry after 0ns\n  latest  refs/tags/v2.3.0  {NEW}\n"
+        )
+    );
+
     let output = repo.run(&["o/tagged@v2", "--format", "json"]).await?;
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let json: serde_json::Value = serde_json::from_slice(&output.stdout)?;
@@ -192,12 +210,14 @@ async fn latest_prints_exact_versions_and_unmatched_constraints() -> TestResult 
             "provider": "github",
             "owner": "o",
             "repo": "tagged",
-            "constraint": "v2",
-            "resolved_ref": "refs/tags/v2",
-            "resolved": "v2.3.0",
-            "resolved_sha": NEW,
-            "latest": "v2.3.0",
-            "latest_sha": NEW,
+            "requested_ref": "v2",
+            "selected_ref": {
+                "matched_full_ref_name": "refs/tags/v2",
+                "object_sha_the_ref_points_to": NEW,
+                "commit_sha_after_peeling_tags": NEW,
+                "highest_release_tag_on_commit": "v2.3.0",
+            },
+            "latest_release_in_same_major": { "release_tag": "v2.3.0", "commit_sha": NEW },
         })
     );
 

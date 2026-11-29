@@ -133,9 +133,20 @@ token_env = "GHE_TOKEN"
 
 **Token**: `GITHUB_TOKEN` environment variable (optional, but recommended)
 
-**Git listing**: tags and branches come from git `ls-refs` first. `github.com`
-clones from `https://github.com`. An `api_base` ending in `/api/v3` clones from
-the root before `/api/v3`. Any other host clones from `https://{host}`.
+**Git listing**: refs come from git `ls-refs` first. The listing holds every ref
+except the `refs/pull/` refs, and each annotated tag keeps its tag object and
+the commit it peels to. `github.com` clones from `https://github.com`. An
+`api_base` ending in `/api/v3` clones from the root before `/api/v3`. Any other
+host clones from `https://{host}`.
+
+**Ref resolution**: on `github.com` the provider resolves a requested ref with
+`GitHubMeasuredActionsRefResolutionRule`, which applies the GitHub Actions
+behaviour that `commitish` measured. A step's action tries `refs/<ref>`, then
+`refs/tags/<ref>`, then `refs/heads/<ref>`. A job's reusable workflow skips
+`refs/<ref>` and rejects `refs/…` and `HEAD` spellings. GitHub Enterprise hosts,
+GitLab and Gitea use `PlainGitTagsBeforeBranchesRule`: a full SHA names itself,
+and a tag wins over a branch of the same name. A ref that a capped API listing
+cannot settle goes to the provider API.
 
 ### GitLab (`actup-provider-gitlab`)
 

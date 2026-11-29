@@ -2004,6 +2004,9 @@ mod tests {
             Some(v1),
         );
         versions.set_branches(HashMap::from([("main".to_string(), "c".repeat(40))]));
+        versions.set_ref_listing_completeness(
+            actup_core::ref_resolution::RefListingCompleteness::EveryRefIsListed,
+        );
         versions.set_other_tags(HashMap::from([("nightly".to_string(), "d".repeat(40))]));
         versions
     }
@@ -2121,6 +2124,9 @@ mod tests {
             Some(new),
         );
         versions.set_branches(HashMap::from([("main".to_string(), "c".repeat(40))]));
+        versions.set_ref_listing_completeness(
+            actup_core::ref_resolution::RefListingCompleteness::EveryRefIsListed,
+        );
         versions.set_other_tags(HashMap::from([("nightly".to_string(), "d".repeat(40))]));
         let mut provider = test_utils::MockProvider::new("github.com");
         for repo in [

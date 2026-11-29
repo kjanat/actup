@@ -17,6 +17,7 @@ path = "src/lib.rs"
 actup-core      = { workspace = true }
 actup-providers = { workspace = true }
 base64          = { workspace = true }  # Base64 decoding for GitHub API content
+commitish       = { workspace = true }  # Measured GitHub Actions ref resolution
 futures         = { workspace = true }  # Async utilities (for parallel requests)
 reqwest         = { workspace = true }  # HTTP client
 serde           = { workspace = true }  # Serialization
