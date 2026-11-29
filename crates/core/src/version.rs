@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     clock::{self, Clock},
     policy,
+    resolution::RefKind,
 };
 
 /// A parsed version from a git ref.
@@ -483,6 +484,32 @@ pub enum Listing {
     Complete,
 }
 
+/// A range of semver releases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Series {
+    /// Every release.
+    All,
+    /// Every `major.x.x` release.
+    Major(u32),
+    /// Every `major.minor.x` release.
+    Minor(u32, u32),
+}
+
+impl Series {
+    /// Whether `version` is a semver release in this series.
+    #[must_use]
+    pub fn contains(self, version: &Version) -> bool {
+        version.is_semver()
+            && match self {
+                Self::All => true,
+                Self::Major(major) => version.major() == Some(major),
+                Self::Minor(major, minor) => {
+                    version.major() == Some(major) && version.minor() == Some(minor)
+                }
+            }
+    }
+}
+
 /// Information about a specific version
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "tsify", derive(tsify::Tsify))]
@@ -743,6 +770,34 @@ impl Set {
     #[must_use]
     pub fn tag_sha(&self, name: &str) -> Option<&str> {
         self.tag(name).map(|t| t.sha())
+    }
+
+    /// Find the highest semver tag in `series`.
+    ///
+    /// Prereleases count only when `allow_prerelease` is set. Ties break as in
+    /// [`Set::find_latest_for`].
+    #[must_use]
+    pub fn newest(&self, series: Series, allow_prerelease: bool) -> Option<&Arc<Info>> {
+        self.semver_tags
+            .list
+            .iter()
+            .filter(|t| series.contains(t.version()))
+            .filter(|t| allow_prerelease || !t.version().is_prerelease())
+            .max_by(|a, b| rank(a.version(), b.version()))
+    }
+
+    /// The kind of ref `name` is and the commit it names.
+    ///
+    /// A full SHA names itself. A tag wins over a branch of the same name.
+    #[must_use]
+    pub fn commit_of<'a>(&'a self, name: &'a str) -> Option<(RefKind, &'a str)> {
+        if Version::parse(name).is_sha() {
+            return Some((RefKind::Sha, name));
+        }
+        self.tag_sha(name)
+            .or_else(|| self.other_tag_sha(name))
+            .map(|sha| (RefKind::Tag, sha))
+            .or_else(|| self.branch_sha(name).map(|sha| (RefKind::Branch, sha)))
     }
 
     /// Find the latest version that `bump` allows for a current version
@@ -1613,6 +1668,46 @@ mod tests {
             Some("v3.1.0")
         );
         assert!(vs.full_tag_on("c").is_none());
+    }
+
+    #[test]
+    fn commit_of_follows_a_sha_then_tags_then_branches() {
+        let sha = "f".repeat(40);
+        let mut vs = Set::from_tags([
+            ("v1".to_string(), "a".to_string()),
+            ("nightly".to_string(), "b".to_string()),
+        ]);
+        vs.set_branches(HashMap::from([
+            ("v1".to_string(), "c".to_string()),
+            ("dev".to_string(), "d".to_string()),
+        ]));
+        assert_eq!(vs.commit_of(&sha), Some((RefKind::Sha, sha.as_str())));
+        assert_eq!(vs.commit_of("v1"), Some((RefKind::Tag, "a")));
+        assert_eq!(vs.commit_of("nightly"), Some((RefKind::Tag, "b")));
+        assert_eq!(vs.commit_of("dev"), Some((RefKind::Branch, "d")));
+        assert_eq!(vs.commit_of("v9"), None);
+    }
+
+    #[test]
+    fn newest_scopes_to_a_series_and_skips_prereleases_unless_allowed() {
+        let vs = Set::from_tags(
+            [
+                ("v1", "a"),
+                ("v1.4.0", "a"),
+                ("v1.5.0-rc.1", "b"),
+                ("v2", "c"),
+                ("v2.0.0", "c"),
+            ]
+            .map(|(n, s)| (n.to_string(), s.to_string())),
+        );
+        let newest = |series, pre| vs.newest(series, pre).map(|t| t.version().as_str());
+        assert_eq!(newest(Series::Major(1), false), Some("v1.4.0"));
+        assert_eq!(newest(Series::Major(1), true), Some("v1.5.0-rc.1"));
+        assert_eq!(newest(Series::Minor(1, 4), false), Some("v1.4.0"));
+        assert_eq!(newest(Series::Minor(1, 5), false), None);
+        assert_eq!(newest(Series::Minor(1, 5), true), Some("v1.5.0-rc.1"));
+        assert_eq!(newest(Series::All, false), Some("v2.0.0"));
+        assert_eq!(newest(Series::Major(3), true), None);
     }
 
     #[test]

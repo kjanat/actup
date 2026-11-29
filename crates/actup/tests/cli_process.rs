@@ -147,11 +147,59 @@ async fn latest_prints_exact_versions_and_unmatched_constraints() -> TestResult 
     let server = remote().await;
     let repo = Repo::new(&server, &[])?;
 
-    for query in ["o/tagged", "o/tagged@v2"] {
+    for (query, expected) in [
+        (
+            "o/tagged",
+            format!("o/tagged\n  latest  refs/tags/v2.3.0  {NEW}\n"),
+        ),
+        (
+            "o/tagged@v2",
+            format!(
+                "o/tagged@v2\n  v2      refs/tags/v2      {NEW}  v2.3.0\n  v2.x.x  refs/tags/v2.3.0  {NEW}\n"
+            ),
+        ),
+        (
+            "o/tagged@v2.3",
+            format!(
+                "o/tagged@v2.3\n  v2.3    not found\n  v2.3.x  refs/tags/v2.3.0  {NEW}\n  v2.x.x  refs/tags/v2.3.0  {NEW}\n"
+            ),
+        ),
+        (
+            "o/tagged@main",
+            format!(
+                "o/tagged@main\n  main    refs/heads/main   {HEAD}\n  latest  refs/tags/v2.3.0  {NEW}\n"
+            ),
+        ),
+        (
+            "o/tagged@2222222222222222222222222222222222222222",
+            format!(
+                "o/tagged@{NEW}\n  {NEW}  commit            {NEW}  v2.3.0\n  latest                                    refs/tags/v2.3.0  {NEW}\n"
+            ),
+        ),
+    ] {
         let output = repo.run(&[query]).await?;
         assert_eq!(output.status.code(), Some(0), "{output:?}");
-        assert_eq!(stdout(&output)?.trim(), "o/tagged  v2 (v2.3.0)");
+        assert_eq!(stdout(&output)?, expected);
     }
+
+    let output = repo.run(&["o/tagged@v2", "--format", "json"]).await?;
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "host": HOST,
+            "provider": "github",
+            "owner": "o",
+            "repo": "tagged",
+            "constraint": "v2",
+            "resolved_ref": "refs/tags/v2",
+            "resolved": "v2.3.0",
+            "resolved_sha": NEW,
+            "latest": "v2.3.0",
+            "latest_sha": NEW,
+        })
+    );
 
     let output = repo.run(&["o/tagged@v99"]).await?;
     assert_eq!(output.status.code(), Some(2), "{output:?}");

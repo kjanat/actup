@@ -1,14 +1,16 @@
 //! Default command: look up the latest version of an action.
 //!
-//! `actup actions/checkout` prints the latest version tag.
-//! `actup actions/checkout@v4` prints the latest within major v4.
+//! `actup actions/checkout` prints the latest release.
+//! `actup actions/checkout@v4.1.0` prints the commit and release `v4.1.0` names,
+//! the latest `v4.1.x` and the latest `v4.x.x`.
 //! `actup gitlab.com/group/project` asks the provider of `gitlab.com`.
 
 use std::sync::Arc;
 
 use actup_core::{
-    ActionRef, Config, FileCache, check_ref_name, parse_action_path, provider, sanitize_line,
-    version,
+    ActionRef, Config, FileCache, RefKind, check_ref_name, parse_action_path, provider,
+    sanitize_line,
+    version::{self, Series},
 };
 use anstream::{eprintln, println};
 use owo_colors::OwoColorize;
@@ -36,13 +38,53 @@ pub struct LookupResult {
     provider: String,
     owner: String,
     repo: String,
-    latest: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    latest_sha: Option<String>,
+    /// The ref written after `@`.
     #[serde(skip_serializing_if = "Option::is_none")]
     constraint: Option<String>,
+    /// The full name of the ref `constraint` names, like `refs/heads/v2`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    exact_version: Option<String>,
+    resolved_ref: Option<String>,
+    /// The highest tag on the commit that `constraint` names.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resolved: Option<String>,
+    /// The commit that `constraint` names.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resolved_sha: Option<String>,
+    /// The latest release in the `major.minor` of a semver `constraint`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    latest_minor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    latest_minor_sha: Option<String>,
+    /// The latest release in the major of a semver `constraint`, else overall.
+    latest: String,
+    latest_sha: String,
+}
+
+/// The commit a ref names, with the tag that names that commit.
+struct Resolved<'a> {
+    kind: RefKind,
+    sha: &'a str,
+    tag: Option<&'a version::Info>,
+}
+
+/// What a lookup found in a [`version::Set`].
+struct Lookup<'a> {
+    resolved: Option<Resolved<'a>>,
+    latest_minor: Option<&'a version::Info>,
+    latest: &'a version::Info,
+}
+
+/// The series a semver `constraint` names: its `major.minor`, then its major.
+fn series_of(constraint: Option<&str>) -> (Option<Series>, Series) {
+    let spec = constraint.map(version::Version::parse);
+    let major = spec.as_ref().and_then(version::Version::major);
+    let minor = spec.as_ref().and_then(version::Version::minor);
+    (
+        major
+            .zip(minor)
+            .map(|(major, minor)| Series::Minor(major, minor)),
+        major.map_or(Series::All, Series::Major),
+    )
 }
 
 /// Parse `[host/]owner/repo` or `[host/]owner/repo@ref` into an [`ActionQuery`].
@@ -70,45 +112,130 @@ fn parse_action_query(input: &str) -> Option<ActionQuery> {
     })
 }
 
-/// Pick the best version to display from a [`version::Set`].
+/// Look up what `constraint` names and the latest releases it allows.
 ///
-/// If a constraint is given (e.g. `v4`), returns the latest within that major.
-/// Otherwise returns the global latest. When the best match is a major-only tag,
-/// also returns the full tag on that tag's commit.
-fn pick_best<'a>(
+/// Returns `None` when no release exists in the major of a semver
+/// `constraint`, or in the repository without one.
+fn lookup<'a>(
     versions: &'a version::Set,
-    constraint: Option<&str>,
-) -> Option<(&'a version::Info, Option<String>)> {
-    if let Some(ref_str) = constraint {
-        let parsed = version::Version::parse(ref_str);
-        if let version::Version::Semver { major, .. } = &parsed {
-            // Try major tag first, then latest_per_major
-            if let Some(major_tag) = versions.major_tags().get(major) {
-                return Some((major_tag, full_tag_on(versions, major_tag)));
-            }
-            if let Some(lpm) = versions.latest_per_major().get(major) {
-                return Some((lpm, None));
-            }
-        }
-        // Non-semver constraint or no match for that major
-        None
+    constraint: Option<&'a str>,
+    prerelease: bool,
+) -> Option<Lookup<'a>> {
+    let (minor, major) = series_of(constraint);
+    let latest = versions.newest(major, prerelease)?;
+    let latest_minor = minor.and_then(|minor| versions.newest(minor, prerelease));
+    let resolved = constraint
+        .and_then(|name| versions.commit_of(name))
+        .map(|(kind, sha)| Resolved {
+            kind,
+            sha,
+            tag: versions.tag_on(sha).map(Arc::as_ref),
+        });
+    Some(Lookup {
+        resolved,
+        latest_minor: latest_minor.map(Arc::as_ref),
+        latest,
+    })
+}
+
+/// The label of a row for `series`, with the `v` prefix of `constraint`.
+fn series_label(series: Series, constraint: Option<&str>) -> String {
+    let v = if constraint.is_some_and(|c| c.starts_with('v')) {
+        "v"
     } else {
-        // Global latest
-        let latest = versions.latest()?;
-        // If there's a major tag for this version, prefer it
-        if let version::Version::Semver { major, .. } = latest.version()
-            && let Some(major_tag) = versions.major_tags().get(major)
-        {
-            return Some((major_tag, full_tag_on(versions, major_tag)));
-        }
-        Some((latest, None))
+        ""
+    };
+    match series {
+        Series::All => "latest".to_string(),
+        Series::Major(major) => format!("{v}{major}.x.x"),
+        Series::Minor(major, minor) => format!("{v}{major}.{minor}.x"),
     }
 }
 
-fn full_tag_on(versions: &version::Set, major_tag: &version::Info) -> Option<String> {
-    versions
-        .full_tag_on(major_tag.sha())
-        .map(|t| t.version().to_string())
+/// The full git name of the ref `name` of `kind`, or `None` for a commit SHA.
+fn full_ref_name(kind: RefKind, name: &str) -> Option<String> {
+    match kind {
+        RefKind::Tag => Some(format!("refs/tags/{name}")),
+        RefKind::Branch => Some(format!("refs/heads/{name}")),
+        RefKind::Sha => None,
+    }
+}
+
+/// One line of human lookup output.
+struct Row<'a> {
+    label: String,
+    value: String,
+    sha: Option<&'a str>,
+    tag: Option<&'a str>,
+}
+
+fn print_human<'r>(query: &ActionQuery, result: &'r LookupResult) {
+    let constraint = result.constraint.as_deref();
+    let (minor, major) = series_of(constraint);
+    let mut rows = Vec::new();
+    if let Some(constraint) = constraint {
+        rows.push(Row {
+            label: constraint.to_string(),
+            value: match (&result.resolved_ref, &result.resolved_sha) {
+                (Some(name), _) => name.clone(),
+                (None, Some(_)) => "commit".to_string(),
+                (None, None) => "not found".to_string(),
+            },
+            sha: result.resolved_sha.as_deref(),
+            tag: result.resolved.as_deref().filter(|tag| *tag != constraint),
+        });
+    }
+    let release = |series: Series, tag: &str, sha: &'r str| Row {
+        label: series_label(series, constraint),
+        value: format!("refs/tags/{tag}"),
+        sha: Some(sha),
+        tag: None,
+    };
+    if let (Some(minor), Some(tag), Some(sha)) =
+        (minor, &result.latest_minor, &result.latest_minor_sha)
+    {
+        rows.push(release(minor, tag, sha));
+    }
+    rows.push(release(major, &result.latest, &result.latest_sha));
+
+    let header = query.constraint.as_ref().map_or_else(
+        || format!("{}/{}", query.owner, query.repo),
+        |c| format!("{}/{}@{c}", query.owner, query.repo),
+    );
+    println!("{}", sanitize_line(&header));
+    let label_width = rows
+        .iter()
+        .map(|row| row.label.chars().count())
+        .max()
+        .unwrap_or(0);
+    let width = rows
+        .iter()
+        .filter(|row| row.sha.is_some())
+        .map(|row| row.value.chars().count())
+        .max()
+        .unwrap_or(0);
+    let last = rows.len().saturating_sub(1);
+    for (i, row) in rows.into_iter().enumerate() {
+        let label = sanitize_line(&row.label);
+        let value = sanitize_line(&row.value);
+        let tag = row
+            .tag
+            .map_or_default(|tag| format!("  {}", sanitize_line(tag)));
+        match row.sha {
+            Some(sha) if i == last => {
+                println!(
+                    "  {label:<label_width$}  {}  {}{tag}",
+                    format!("{value:<width$}").green(),
+                    sha.dimmed()
+                );
+            }
+            Some(sha) => println!(
+                "  {label:<label_width$}  {value:<width$}  {}{tag}",
+                sha.dimmed()
+            ),
+            None => println!("  {label:<label_width$}  {}", value.yellow()),
+        }
+    }
 }
 
 /// Run the latest-version lookup.
@@ -160,7 +287,8 @@ pub async fn run(
         }
     };
 
-    let Some((best, exact_version)) = pick_best(versions, query.constraint.as_deref()) else {
+    let prerelease = config.policy_for(&action_ref).prerelease;
+    let Some(found) = lookup(versions, query.constraint.as_deref(), prerelease) else {
         let context = query
             .constraint
             .as_ref()
@@ -178,25 +306,27 @@ pub async fn run(
         provider: provider.kind().to_string(),
         owner: query.owner.clone(),
         repo: query.repo.clone(),
-        latest: best.version().to_string(),
-        latest_sha: Some(best.sha().to_string()),
         constraint: query.constraint.clone(),
-        exact_version: exact_version.clone(),
+        resolved: found
+            .resolved
+            .as_ref()
+            .and_then(|r| r.tag)
+            .map(|t| t.version().to_string()),
+        resolved_ref: found.resolved.as_ref().and_then(|r| {
+            query
+                .constraint
+                .as_deref()
+                .and_then(|name| full_ref_name(r.kind, name))
+        }),
+        resolved_sha: found.resolved.as_ref().map(|r| r.sha.to_string()),
+        latest_minor: found.latest_minor.map(|t| t.version().to_string()),
+        latest_minor_sha: found.latest_minor.map(|t| t.sha().to_string()),
+        latest: found.latest.version().to_string(),
+        latest_sha: found.latest.sha().to_string(),
     };
 
     match args.format {
-        OutputFormat::Human => {
-            let suffix = exact_version
-                .as_ref()
-                .filter(|ev| ev.as_str() != result.latest.as_str())
-                .map_or_default(|ev| format!(" ({ev})"));
-            println!(
-                "{}  {}{}",
-                sanitize_line(&format!("{}/{}", query.owner, query.repo)),
-                sanitize_line(&result.latest).green(),
-                sanitize_line(&suffix).dimmed()
-            );
-        }
+        OutputFormat::Human => print_human(&query, &result),
         OutputFormat::Json => match crate::structured::json_pretty(&result) {
             Ok(json) => println!("{json}"),
             Err(e) => eprintln!("Error serializing result: {e}"),
@@ -386,126 +516,151 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn pick_best_global_latest() -> Result<(), Box<dyn std::error::Error>> {
-        use std::{collections::HashMap, sync::Arc};
-
-        let info = Arc::new(version::Info::new(version::Version::parse("v6.0.2"), "abc"));
-        let set = version::Set::build(
-            vec![Arc::clone(&info)],
-            HashMap::new(),
-            HashMap::new(),
-            Some(info),
+    fn sbom_action() -> version::Set {
+        let mut set = version::Set::from_tags(
+            [
+                ("v0", "c240"),
+                ("v0.23.0", "c230"),
+                ("v0.23.1", "c231"),
+                ("v0.24.0", "c240"),
+                ("v0.24.1", "c241"),
+                ("v0.24.4", "c244"),
+                ("v0.25.0-rc.1", "c25r"),
+            ]
+            .map(|(n, s)| (n.to_string(), s.to_string())),
         );
+        set.set_branches(std::collections::HashMap::from([(
+            "main".to_string(),
+            "head".to_string(),
+        )]));
+        set
+    }
 
-        let (best, exact) = pick_best(&set, None).ok_or("no best version")?;
-        assert_eq!(best.version().to_string(), "v6.0.2");
-        assert!(exact.is_none());
-        Ok(())
+    type Found<'a> = (
+        Option<(RefKind, &'a str)>,
+        Option<&'a str>,
+        Option<&'a str>,
+        &'a str,
+    );
+
+    fn row<'a>(found: &Lookup<'a>) -> Found<'a> {
+        (
+            found.resolved.as_ref().map(|r| (r.kind, r.sha)),
+            found
+                .resolved
+                .as_ref()
+                .and_then(|r| r.tag)
+                .map(|t| t.version().as_str()),
+            found.latest_minor.map(|t| t.version().as_str()),
+            found.latest.version().as_str(),
+        )
     }
 
     #[test]
-    fn pick_best_with_major_tag() -> Result<(), Box<dyn std::error::Error>> {
-        use std::{collections::HashMap, sync::Arc};
-
-        let full = Arc::new(version::Info::new(version::Version::parse("v6.0.2"), "abc"));
-        let major = Arc::new(version::Info::new(version::Version::parse("v6"), "abc"));
-
-        let mut major_tags = HashMap::new();
-        major_tags.insert(6, Arc::clone(&major));
-        let mut lpm = HashMap::new();
-        lpm.insert(6, Arc::clone(&full));
-
-        let set = version::Set::build(
-            vec![Arc::clone(&full)],
-            lpm,
-            major_tags,
-            Some(Arc::clone(&full)),
-        );
-
-        // Global latest should prefer major tag and show exact
-        let (best, exact) = pick_best(&set, None).ok_or("no best version")?;
-        assert_eq!(best.version().to_string(), "v6");
-        assert_eq!(exact.as_deref(), Some("v6.0.2"));
-        Ok(())
-    }
-
-    #[test]
-    fn pick_best_constrained_major() -> Result<(), Box<dyn std::error::Error>> {
-        use std::{collections::HashMap, sync::Arc};
-
-        let v4 = Arc::new(version::Info::new(version::Version::parse("v4"), "sha4"));
-        let v4_full = Arc::new(version::Info::new(
-            version::Version::parse("v4.2.1"),
-            "sha4",
-        ));
-        let v6 = Arc::new(version::Info::new(
-            version::Version::parse("v6.0.0"),
-            "sha6",
-        ));
-
-        let mut major_tags = HashMap::new();
-        major_tags.insert(4, Arc::clone(&v4));
-        let mut lpm = HashMap::new();
-        lpm.insert(4, Arc::clone(&v4_full));
-        lpm.insert(6, Arc::clone(&v6));
-
-        let set = version::Set::build(
-            vec![Arc::clone(&v4_full), Arc::clone(&v6)],
-            lpm,
-            major_tags,
-            Some(Arc::clone(&v6)),
-        );
-
-        // Constrained to v4 should return major tag v4 with exact v4.2.1
-        let (best, exact) = pick_best(&set, Some("v4")).ok_or("no best version")?;
-        assert_eq!(best.version().to_string(), "v4");
-        assert_eq!(exact.as_deref(), Some("v4.2.1"));
-        Ok(())
-    }
-
-    #[test]
-    fn pick_best_names_the_tag_on_a_lagging_major_tag() {
-        use std::{collections::HashMap, sync::Arc};
-
-        let older = Arc::new(version::Info::new(version::Version::parse("v6.0.1"), "old"));
-        let newer = Arc::new(version::Info::new(version::Version::parse("v6.0.2"), "new"));
-        let major = Arc::new(version::Info::new(version::Version::parse("v6"), "old"));
-        let set = version::Set::build(
-            vec![Arc::clone(&older), Arc::clone(&newer), Arc::clone(&major)],
-            HashMap::from([(6, Arc::clone(&newer))]),
-            HashMap::from([(6, major)]),
-            Some(newer),
-        );
-
-        for constraint in [None, Some("v6")] {
-            let Some((best, exact)) = pick_best(&set, constraint) else {
-                panic!("expected a pick for {constraint:?}");
+    fn lookup_reports_the_commit_a_ref_names_and_the_releases_after_it() {
+        let set = sbom_action();
+        for (constraint, expected) in [
+            (None, (None, None, None, "v0.24.4")),
+            (
+                Some("v0"),
+                (
+                    Some((RefKind::Tag, "c240")),
+                    Some("v0.24.0"),
+                    None,
+                    "v0.24.4",
+                ),
+            ),
+            (Some("v0.23"), (None, None, Some("v0.23.1"), "v0.24.4")),
+            (
+                Some("v0.24.1"),
+                (
+                    Some((RefKind::Tag, "c241")),
+                    Some("v0.24.1"),
+                    Some("v0.24.4"),
+                    "v0.24.4",
+                ),
+            ),
+            (
+                Some("v0.24.4"),
+                (
+                    Some((RefKind::Tag, "c244")),
+                    Some("v0.24.4"),
+                    Some("v0.24.4"),
+                    "v0.24.4",
+                ),
+            ),
+            (Some("v0.24.9"), (None, None, Some("v0.24.4"), "v0.24.4")),
+            (Some("v0.26.0"), (None, None, None, "v0.24.4")),
+            (
+                Some("main"),
+                (Some((RefKind::Branch, "head")), None, None, "v0.24.4"),
+            ),
+        ] {
+            let Some(found) = lookup(&set, constraint, false) else {
+                panic!("expected a lookup for {constraint:?}");
             };
-            assert_eq!(best.version().as_str(), "v6", "{constraint:?}");
-            assert_eq!(exact.as_deref(), Some("v6.0.1"), "{constraint:?}");
+            assert_eq!(row(&found), expected, "{constraint:?}");
         }
     }
 
     #[test]
-    fn pick_best_no_match_for_constraint() {
-        use std::{collections::HashMap, sync::Arc};
-
-        let v6 = Arc::new(version::Info::new(version::Version::parse("v6.0.0"), "sha"));
-        let set = version::Set::build(
-            vec![Arc::clone(&v6)],
-            HashMap::new(),
-            HashMap::new(),
-            Some(v6),
+    fn lookup_names_the_release_of_a_pinned_sha() -> Result<(), Box<dyn std::error::Error>> {
+        let sha = "a".repeat(40);
+        let set = version::Set::from_tags([("v2.1.0".to_string(), sha.clone())]);
+        let found = lookup(&set, Some(&sha), false).ok_or("no lookup")?;
+        assert_eq!(
+            row(&found),
+            (
+                Some((RefKind::Sha, sha.as_str())),
+                Some("v2.1.0"),
+                None,
+                "v2.1.0"
+            )
         );
-
-        // No v99 exists
-        assert!(pick_best(&set, Some("v99")).is_none());
+        Ok(())
     }
 
     #[test]
-    fn pick_best_empty_set() {
-        let set = version::Set::new();
-        assert!(pick_best(&set, None).is_none());
+    fn lookup_counts_prereleases_when_the_policy_allows_them()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let set = sbom_action();
+        let found = lookup(&set, Some("v0.25"), true).ok_or("no lookup")?;
+        assert_eq!(
+            row(&found),
+            (None, None, Some("v0.25.0-rc.1"), "v0.25.0-rc.1")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn series_label_names_the_range_in_the_style_of_the_constraint() {
+        for (series, constraint, expected) in [
+            (Series::All, None, "latest"),
+            (Series::All, Some("main"), "latest"),
+            (Series::Major(0), Some("v0"), "v0.x.x"),
+            (Series::Minor(0, 24), Some("v0.24.3"), "v0.24.x"),
+            (Series::Minor(1, 2), Some("1.2.3"), "1.2.x"),
+        ] {
+            assert_eq!(series_label(series, constraint), expected, "{series:?}");
+        }
+    }
+
+    #[test]
+    fn full_ref_name_spells_the_git_name_of_a_tag_or_branch() {
+        assert_eq!(
+            full_ref_name(RefKind::Tag, "v0").as_deref(),
+            Some("refs/tags/v0")
+        );
+        assert_eq!(
+            full_ref_name(RefKind::Branch, "v2").as_deref(),
+            Some("refs/heads/v2")
+        );
+        assert_eq!(full_ref_name(RefKind::Sha, &"a".repeat(40)), None);
+    }
+
+    #[test]
+    fn lookup_finds_nothing_outside_every_major() {
+        assert!(lookup(&sbom_action(), Some("v99"), false).is_none());
+        assert!(lookup(&version::Set::new(), None, false).is_none());
     }
 }

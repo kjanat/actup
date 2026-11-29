@@ -114,7 +114,7 @@ impl CheckResult {
             ),
             _ => None,
         };
-        let listed = current_commit(action_ref, versions);
+        let listed = versions.commit_of(action_ref.ref_str());
         let Some(sha) = listed.map(|(_, sha)| sha).or(resolved) else {
             return Self {
                 suggestion,
@@ -483,7 +483,7 @@ pub fn check_action(
 
 /// Only major tags (and pins on them) need ancestry rather than version ordering.
 fn major_current_sha<'a>(action: &'a ActionRef, versions: &'a version::Set) -> Option<&'a str> {
-    let (_, sha) = current_commit(action, versions)?;
+    let (_, sha) = versions.commit_of(action.ref_str())?;
     if action.is_sha() {
         versions
             .major_tags()
@@ -683,22 +683,6 @@ fn status_for_verified_target(
     } else {
         status
     }
-}
-
-fn current_commit<'a>(
-    action_ref: &'a ActionRef,
-    versions: &'a version::Set,
-) -> Option<(RefKind, &'a str)> {
-    let name = action_ref.ref_str();
-    if action_ref.is_sha() {
-        return Some((RefKind::Sha, name));
-    }
-    versions
-        .tag(name)
-        .map(|t| t.sha())
-        .or_else(|| versions.other_tag_sha(name))
-        .map(|sha| (RefKind::Tag, sha))
-        .or_else(|| versions.branch_sha(name).map(|sha| (RefKind::Branch, sha)))
 }
 
 fn classify(
