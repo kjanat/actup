@@ -117,7 +117,7 @@ impl From<&version::Info> for ReleaseOutput {
 struct Lookup<'a> {
     selection: Option<RefSelectionOutcome>,
     latest_minor: Option<&'a version::Info>,
-    latest: &'a version::Info,
+    latest: Option<&'a version::Info>,
 }
 
 /// The series a semver `constraint` names: its `major.minor`, then its major.
@@ -160,8 +160,8 @@ fn parse_action_query(input: &str) -> Option<ActionQuery> {
 
 /// Look up the ref `constraint` selects under `rule` and the latest releases it allows.
 ///
-/// Returns `None` when no release exists in the major of a semver
-/// `constraint`, or in the repository without one.
+/// Returns `None` when the repository has no release in the series of
+/// `constraint` and no listed ref matches `constraint`.
 fn lookup<'a>(
     versions: &'a version::Set,
     action_ref: &ActionRef,
@@ -170,7 +170,7 @@ fn lookup<'a>(
     rule: &dyn RefNameResolutionRule,
 ) -> Option<Lookup<'a>> {
     let (minor, major) = series_of(constraint);
-    let latest = versions.newest(major, prerelease)?;
+    let latest = versions.newest(major, prerelease).map(Arc::as_ref);
     let latest_minor = minor.and_then(|minor| versions.newest(minor, prerelease));
     let selection = constraint.map(|requested| {
         select_ref_from_snapshot(
@@ -181,6 +181,12 @@ fn lookup<'a>(
             &versions.ref_snapshot(),
         )
     });
+    let no_listed_ref_matches_the_constraint = selection
+        .as_ref()
+        .is_none_or(|outcome| matches!(outcome, RefSelectionOutcome::NoMatchingRefExists));
+    if latest.is_none() && no_listed_ref_matches_the_constraint {
+        return None;
+    }
     Some(Lookup {
         selection,
         latest_minor: latest_minor.map(Arc::as_ref),
@@ -374,9 +380,22 @@ fn lookup_result(
                 .collect()
         }),
         latest_release_in_same_minor: found.latest_minor.map(ReleaseOutput::from),
-        latest_release_in_same_major: semver.then(|| ReleaseOutput::from(found.latest)),
-        latest_release_overall: (!semver).then(|| ReleaseOutput::from(found.latest)),
+        latest_release_in_same_major: found.latest.filter(|_| semver).map(ReleaseOutput::from),
+        latest_release_overall: found.latest.filter(|_| !semver).map(ReleaseOutput::from),
     }
+}
+
+fn report_that_no_versions_were_found(query: &ActionQuery) -> CliExitCode {
+    let context = query
+        .constraint
+        .as_ref()
+        .map_or_default(|c| format!(" matching {c}"));
+    let message = format!(
+        "No versions found for {}/{}{context}",
+        query.owner, query.repo
+    );
+    eprintln!("{}", sanitize_line(&message));
+    CliExitCode::UserError
 }
 
 /// Run the latest-version lookup.
@@ -436,16 +455,7 @@ pub async fn run(
         prerelease,
         provider.ref_name_resolution_rule(),
     ) else {
-        let context = query
-            .constraint
-            .as_ref()
-            .map_or_default(|c| format!(" matching {c}"));
-        let message = format!(
-            "No versions found for {}/{}{context}",
-            query.owner, query.repo
-        );
-        eprintln!("{}", sanitize_line(&message));
-        return CliExitCode::UserError;
+        return report_that_no_versions_were_found(&query);
     };
 
     let mut result = lookup_result(provider, &query, versions, &found);
@@ -468,6 +478,9 @@ pub async fn run(
             }
             Err(e) if e.is_environment_error() => {
                 result.why_no_ref_was_selected = Some(actup_core::error::chain(&e));
+            }
+            Err(_) if found.latest.is_none() => {
+                return report_that_no_versions_were_found(&query);
             }
             Err(_) => {
                 result.why_no_ref_was_selected =
@@ -712,7 +725,7 @@ mod tests {
         Option<(Option<RefKind>, String)>,
         Option<String>,
         Option<&'a str>,
-        &'a str,
+        Option<&'a str>,
     );
 
     fn row<'a>(versions: &version::Set, found: &Lookup<'a>) -> Found<'a> {
@@ -726,7 +739,7 @@ mod tests {
                 .and_then(|s| versions.tag_on(s.commit_sha()))
                 .map(|t| t.version().to_string()),
             found.latest_minor.map(|t| t.version().as_str()),
-            found.latest.version().as_str(),
+            found.latest.map(|t| t.version().as_str()),
         )
     }
 
@@ -736,26 +749,45 @@ mod tests {
         let tag = |sha: &str| Some((Some(RefKind::Tag), sha.to_string()));
         let named = |tag: &str| Some(tag.to_string());
         for (constraint, expected) in [
-            (None, (None, None, None, "v0.24.4")),
-            (Some("v0"), (tag("c240"), named("v0.24.0"), None, "v0.24.4")),
-            (Some("v0.23"), (None, None, Some("v0.23.1"), "v0.24.4")),
+            (None, (None, None, None, Some("v0.24.4"))),
+            (
+                Some("v0"),
+                (tag("c240"), named("v0.24.0"), None, Some("v0.24.4")),
+            ),
+            (
+                Some("v0.23"),
+                (None, None, Some("v0.23.1"), Some("v0.24.4")),
+            ),
             (
                 Some("v0.24.1"),
-                (tag("c241"), named("v0.24.1"), Some("v0.24.4"), "v0.24.4"),
+                (
+                    tag("c241"),
+                    named("v0.24.1"),
+                    Some("v0.24.4"),
+                    Some("v0.24.4"),
+                ),
             ),
             (
                 Some("v0.24.4"),
-                (tag("c244"), named("v0.24.4"), Some("v0.24.4"), "v0.24.4"),
+                (
+                    tag("c244"),
+                    named("v0.24.4"),
+                    Some("v0.24.4"),
+                    Some("v0.24.4"),
+                ),
             ),
-            (Some("v0.24.9"), (None, None, Some("v0.24.4"), "v0.24.4")),
-            (Some("v0.26.0"), (None, None, None, "v0.24.4")),
+            (
+                Some("v0.24.9"),
+                (None, None, Some("v0.24.4"), Some("v0.24.4")),
+            ),
+            (Some("v0.26.0"), (None, None, None, Some("v0.24.4"))),
             (
                 Some("main"),
                 (
                     Some((Some(RefKind::Branch), "head".to_string())),
                     None,
                     None,
-                    "v0.24.4",
+                    Some("v0.24.4"),
                 ),
             ),
         ] {
@@ -777,7 +809,7 @@ mod tests {
                 Some((Some(RefKind::Sha), sha)),
                 Some("v2.1.0".to_string()),
                 None,
-                "v2.1.0"
+                Some("v2.1.0")
             )
         );
         Ok(())
@@ -790,7 +822,7 @@ mod tests {
         let found = look(&set, Some("v0.25"), true).ok_or("no lookup")?;
         assert_eq!(
             row(&set, &found),
-            (None, None, Some("v0.25.0-rc.1"), "v0.25.0-rc.1")
+            (None, None, Some("v0.25.0-rc.1"), Some("v0.25.0-rc.1"))
         );
         Ok(())
     }
@@ -871,5 +903,47 @@ mod tests {
     fn lookup_finds_nothing_outside_every_major() {
         assert!(look(&sbom_action(), Some("v99"), false).is_none());
         assert!(look(&version::Set::new(), None, false).is_none());
+    }
+
+    fn repo_without_releases(completeness: RefListingCompleteness) -> version::Set {
+        let mut set = version::Set::new();
+        set.set_branches(std::collections::HashMap::from([(
+            "master".to_string(),
+            "head".to_string(),
+        )]));
+        set.set_ref_listing_completeness(completeness);
+        set
+    }
+
+    #[test]
+    fn lookup_selects_a_branch_of_a_repo_without_releases() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let set = repo_without_releases(RefListingCompleteness::EveryRefIsListed);
+        let found = look(&set, Some("master"), false).ok_or("no lookup")?;
+        assert_eq!(
+            row(&set, &found),
+            (
+                Some((Some(RefKind::Branch), "head".to_string())),
+                None,
+                None,
+                None
+            )
+        );
+        assert!(look(&set, Some("no-such-branch"), false).is_none());
+        assert!(look(&set, None, false).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn lookup_of_a_repo_without_releases_keeps_an_undecided_ref_for_the_provider()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let set = repo_without_releases(RefListingCompleteness::UnlistedRefsAreUnknown);
+        let found = look(&set, Some("main"), false).ok_or("no lookup")?;
+        assert!(matches!(
+            found.selection,
+            Some(RefSelectionOutcome::SnapshotIsMissingRefNeededToDecide(_))
+        ));
+        assert!(found.latest.is_none());
+        Ok(())
     }
 }

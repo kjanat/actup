@@ -22,15 +22,18 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 async fn remote() -> MockServer {
     let server = MockServer::start().await;
     for (repo, latest) in [
-        ("old", "v1.1.0"),
-        ("new", "v1.1.0"),
-        ("major", "v2.0.0"),
-        ("tagged", "v2.3.0"),
+        ("old", Some("v1.1.0")),
+        ("new", Some("v1.1.0")),
+        ("major", Some("v2.0.0")),
+        ("tagged", Some("v2.3.0")),
+        ("untagged", None),
     ] {
-        let mut tags = vec![
-            serde_json::json!({ "name": latest, "commit": { "sha": NEW } }),
-            serde_json::json!({ "name": "v1.0.0", "commit": { "sha": OLD } }),
-        ];
+        let mut tags = latest.map_or_else(Vec::new, |latest| {
+            vec![
+                serde_json::json!({ "name": latest, "commit": { "sha": NEW } }),
+                serde_json::json!({ "name": "v1.0.0", "commit": { "sha": OLD } }),
+            ]
+        });
         if repo == "tagged" {
             tags.push(serde_json::json!({ "name": "v2", "commit": { "sha": NEW } }));
         }
@@ -228,6 +231,30 @@ async fn latest_prints_exact_versions_and_unmatched_constraints() -> TestResult 
         stderr.contains("No versions found for o/tagged matching v99"),
         "{stderr}"
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn latest_resolves_a_branch_of_a_repo_without_releases() -> TestResult {
+    let server = remote().await;
+    let repo = Repo::new(&server, &[])?;
+
+    let output = repo.run(&["o/untagged@main"]).await?;
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        stdout(&output)?,
+        format!("o/untagged@main\n  main  provider lookup  {HEAD}\n")
+    );
+
+    for query in ["o/untagged@nope", "o/untagged"] {
+        let output = repo.run(&[query]).await?;
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(
+            stderr.contains("No versions found for o/untagged"),
+            "{stderr}"
+        );
+    }
     Ok(())
 }
 
