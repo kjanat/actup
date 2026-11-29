@@ -12,13 +12,15 @@ use actup_core::{
     ref_resolution::{PlainGitTagsBeforeBranchesRule, RefNameResolutionRule},
     version,
 };
-use actup_providers::{RepoLabel, filename_label, list_refs, parse_action_yml, process_tags};
+use actup_providers::{
+    GitSmartHttpRefListingClient, RepoLabel, filename_label, parse_action_yml, process_tags,
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use tracing::{debug, warn};
 
 use crate::{
     GitHubMeasuredActionsRefResolutionRule,
-    client::{Conditional, GitHubClient, Tagged},
+    client::{Conditional, GitHubClient, Tagged, is_loopback_host},
     types::{GitHubBranch, GitHubRepo, GitHubTag},
 };
 
@@ -101,6 +103,7 @@ pub enum Revalidation {
 /// GitHub provider for resolving action versions
 pub struct GitHubProvider {
     client: GitHubClient,
+    git_ref_listing_client: GitSmartHttpRefListingClient,
     host: String,
     max_tags: NonZeroU8,
     token: Option<String>,
@@ -123,9 +126,11 @@ impl GitHubProvider {
     /// Returns error if HTTP client cannot be created or token is invalid.
     pub fn with_host(api_base: &str, host: &str, token: Option<&str>) -> Result<Self> {
         let client = GitHubClient::with_api_base(api_base, host, token)?;
+        let git_ref_listing_client = GitSmartHttpRefListingClient::new(is_loopback_host(api_base))?;
         Ok(Self {
             host: host.to_string(),
             client,
+            git_ref_listing_client,
             max_tags: DEFAULT_MAX_TAGS_PER_REPO,
             token: token.map(String::from),
         })
@@ -158,7 +163,7 @@ impl GitHubProvider {
         ))
     }
 
-    /// Fetch every ref except pull request refs over the git wire protocol.
+    /// Fetch every ref except pull request refs over git smart HTTP.
     ///
     /// # Errors
     ///
@@ -166,13 +171,15 @@ impl GitHubProvider {
     /// does not exist.
     pub async fn versions_via_git(&self, repo: &ActionRepoId) -> Result<version::Set> {
         let label = RepoLabel::new(repo.owner(), repo.repo(), Some(self.host.clone()));
-        let refs = list_refs(
-            self.clone_url(repo)?,
-            self.token.clone(),
-            label,
-            PULL_REQUEST_REFS,
-        )
-        .await?;
+        let refs = self
+            .git_ref_listing_client
+            .list_every_ref_except_skipped_prefixes(
+                &self.clone_url(repo)?,
+                self.token.as_deref(),
+                &label,
+                PULL_REQUEST_REFS,
+            )
+            .await?;
 
         debug!(
             owner = %repo.owner(),

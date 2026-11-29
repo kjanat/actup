@@ -11,7 +11,7 @@ use actup_core::{
 use actup_provider_github::{GitHubProvider, REGISTRATION, create_batch_fetcher};
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
-    matchers::{method, path, query_param},
+    matchers::{header, method, path, query_param},
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -36,6 +36,10 @@ fn api_base(server: &MockServer) -> String {
 }
 
 async fn serve_refs(server: &MockServer) {
+    serve_refs_to(server, None).await;
+}
+
+async fn serve_refs_to(server: &MockServer, authorization: Option<&str>) {
     let advertisement = [
         pkt("version 2\n"),
         pkt("agent=git/2.45.0\n"),
@@ -45,13 +49,19 @@ async fn serve_refs(server: &MockServer) {
         "0000".to_string(),
     ]
     .concat();
-    Mock::given(method("GET"))
+    let mut discovery = Mock::given(method("GET"))
         .and(path("/o/r.git/info/refs"))
         .and(query_param("service", "git-upload-pack"))
+        .and(header("git-protocol", "version=2"));
+    if let Some(authorization) = authorization {
+        discovery = discovery.and(header("authorization", authorization));
+    }
+    discovery
         .respond_with(
             ResponseTemplate::new(200)
                 .set_body_raw(advertisement, "application/x-git-upload-pack-advertisement"),
         )
+        .expect(1)
         .mount(server)
         .await;
 
@@ -65,11 +75,20 @@ async fn serve_refs(server: &MockServer) {
         "0000".to_string(),
     ]
     .concat();
-    Mock::given(method("POST"))
+    let mut ls_refs = Mock::given(method("POST"))
         .and(path("/o/r.git/git-upload-pack"))
+        .and(header(
+            "content-type",
+            "application/x-git-upload-pack-request",
+        ));
+    if let Some(authorization) = authorization {
+        ls_refs = ls_refs.and(header("authorization", authorization));
+    }
+    ls_refs
         .respond_with(
             ResponseTemplate::new(200).set_body_raw(refs, "application/x-git-upload-pack-result"),
         )
+        .expect(1)
         .mount(server)
         .await;
 }
@@ -128,6 +147,128 @@ async fn get_versions_lists_refs_over_git() -> TestResult {
     let set = provider.get_versions(&repo()).await?;
 
     assert_listed(&set);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_token_reaches_both_git_requests_as_basic_auth() -> TestResult {
+    let server = MockServer::start().await;
+    serve_refs_to(&server, Some("Basic eC1hY2Nlc3MtdG9rZW46dG9r")).await;
+
+    let provider = GitHubProvider::with_host(&api_base(&server), HOST, Some("tok"))?;
+    let set = provider.versions_via_git(&repo()).await?;
+
+    assert_listed(&set);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_private_repo_without_a_token_is_an_auth_error_and_falls_back_to_rest() -> TestResult {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/o/r.git/info/refs"))
+        .respond_with(ResponseTemplate::new(401))
+        .expect(2)
+        .mount(&server)
+        .await;
+    refuse_rest(&server, 1).await;
+
+    let provider = GitHubProvider::with_host(&api_base(&server), HOST, None)?;
+    let error = provider
+        .versions_via_git(&repo())
+        .await
+        .err()
+        .ok_or("listed")?;
+    assert!(
+        matches!(&error, Error::Auth { provider, reason, .. } if provider == HOST && reason == "o/r"),
+        "{error:?}"
+    );
+
+    let error = provider.get_versions(&repo()).await.err().ok_or("listed")?;
+    assert!(matches!(error, Error::NotFound { .. }), "{error:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_protocol_v0_server_is_listed_from_its_advertisement() -> TestResult {
+    let server = MockServer::start().await;
+    let advertisement = [
+        pkt("# service=git-upload-pack\n"),
+        "0000".to_string(),
+        pkt(&format!(
+            "{HEAD} HEAD\0symref=HEAD:refs/heads/main agent=git/2.45.0\n"
+        )),
+        pkt(&format!("{HEAD} refs/heads/main\n")),
+        pkt(&format!("{COMMIT_A} refs/tags/v1.0.0\n")),
+        pkt(&format!("{TAG_OBJECT} refs/tags/v1.1.0\n")),
+        pkt(&format!("{COMMIT_B} refs/tags/v1.1.0^{{}}\n")),
+        "0000".to_string(),
+    ]
+    .concat();
+    Mock::given(method("GET"))
+        .and(path("/o/r.git/info/refs"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(advertisement, "application/x-git-upload-pack-advertisement"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let provider = GitHubProvider::with_host(&api_base(&server), HOST, None)?;
+    let set = provider.versions_via_git(&repo()).await?;
+
+    assert_listed(&set);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unreachable_git_server_is_a_network_error() -> TestResult {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")?
+        .local_addr()?
+        .port();
+
+    let provider =
+        GitHubProvider::with_host(&format!("http://127.0.0.1:{port}/api/v3"), HOST, None)?;
+    let error = provider
+        .versions_via_git(&repo())
+        .await
+        .err()
+        .ok_or("listed")?;
+
+    assert!(
+        matches!(&error, Error::Network { operation, .. } if operation == "ls-refs o/r"),
+        "{error:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_server_that_does_not_speak_smart_http_is_a_network_error() -> TestResult {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/o/r.git/info/refs"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw("<html>", "text/html"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let provider = GitHubProvider::with_host(&api_base(&server), HOST, None)?;
+    let error = provider
+        .versions_via_git(&repo())
+        .await
+        .err()
+        .ok_or("listed")?;
+
+    assert!(
+        matches!(&error, Error::Network { operation, .. } if operation == "ls-refs o/r"),
+        "{error:?}"
+    );
     Ok(())
 }
 

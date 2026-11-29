@@ -5,22 +5,22 @@ Shared utility layer between `actup-core` and individual provider crates
 
 ## Module Map
 
-| Module          | Purpose                                                         | Key Types                                           |
-| --------------- | --------------------------------------------------------------- | --------------------------------------------------- |
-| `action_yml.rs` | Parse action.yml/action.yaml files                              | `RawActionYml`, `parse_action_yml`                  |
-| `tags.rs`       | Common tag processing across providers                          | `TagLike` trait, `process_tags`                     |
-| `ls_refs.rs`    | List every remote ref over git protocol, minus skipped prefixes | `list_refs`, `RemoteRefs`, `RemoteTag`, `RepoLabel` |
-| `client.rs`     | Shared HTTP client constants                                    | `DEFAULT_MAX_RETRIES`, `MAX_PER_PAGE`               |
-| `lib.rs`        | Re-exports and the loaded-filename helper                       | `filename_label`                                    |
+| Module          | Purpose                                                           | Key Types                                                              |
+| --------------- | ----------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| `action_yml.rs` | Parse action.yml/action.yaml files                                | `RawActionYml`, `parse_action_yml`                                     |
+| `tags.rs`       | Common tag processing across providers                            | `TagLike` trait, `process_tags`                                        |
+| `ls_refs.rs`    | List every remote ref over git smart HTTP, minus skipped prefixes | `GitSmartHttpRefListingClient`, `RemoteRefs`, `RemoteTag`, `RepoLabel` |
+| `client.rs`     | Shared HTTP client constants                                      | `DEFAULT_MAX_RETRIES`, `MAX_PER_PAGE`                                  |
+| `lib.rs`        | Re-exports and the loaded-filename helper                         | `filename_label`                                                       |
 
 ## Where to Look
 
-| Task                     | Start Here                                   |
-| ------------------------ | -------------------------------------------- |
-| Change tag normalization | `actup-core` `version.rs` → `Set::from_tags` |
-| Parse action metadata    | `action_yml.rs`                              |
-| Change git ref listing   | `ls_refs.rs` → `list_refs`                   |
-| Modify HTTP defaults     | `client.rs`                                  |
+| Task                     | Start Here                                                                            |
+| ------------------------ | ------------------------------------------------------------------------------------- |
+| Change tag normalization | `actup-core` `version.rs` → `Set::from_tags`                                          |
+| Parse action metadata    | `action_yml.rs`                                                                       |
+| Change git ref listing   | `ls_refs.rs` → `GitSmartHttpRefListingClient::list_every_ref_except_skipped_prefixes` |
+| Modify HTTP defaults     | `client.rs`                                                                           |
 
 ## Conventions
 
@@ -35,6 +35,6 @@ Shared utility layer between `actup-core` and individual provider crates
 ## Anti-Patterns
 
 - **Not a provider registry**: Don't add provider-specific logic here
-- **Network access is host-neutral**: `list_refs` speaks the git smart-HTTP
+- **Network access is host-neutral**: `GitSmartHttpRefListingClient` speaks the git smart-HTTP
   protocol every host shares; host REST and GraphQL APIs belong in provider
   crates
