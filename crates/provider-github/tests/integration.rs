@@ -289,6 +289,60 @@ async fn resolve_short_sha_falls_back_to_commit() -> Result<(), Box<dyn std::err
 }
 
 #[tokio::test]
+async fn resolve_full_sha_asks_the_commits_api_only() -> Result<(), Box<dyn std::error::Error>> {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/repos/o/r/commits/{FULL_SHA}")))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(format!(r#"{{"sha": "{FULL_SHA}"}}"#)),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let sha = provider(&server)?
+        .resolve_ref_to_sha(&ActionRepoId::simple("o", "r"), FULL_SHA)
+        .await?;
+    assert_eq!(sha.as_str(), FULL_SHA);
+    let requests = server.received_requests().await.unwrap_or_default();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn resolve_keeps_an_environment_error_of_the_tag_lookup()
+-> Result<(), Box<dyn std::error::Error>> {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/git/ref/tags/v1"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "0")
+                .set_body_string(r#"{"message": "rate limited"}"#),
+        )
+        .mount(&server)
+        .await;
+
+    let result = provider(&server)?
+        .resolve_ref_to_sha(&ActionRepoId::simple("o", "r"), "v1")
+        .await;
+    assert!(
+        result
+            .as_ref()
+            .is_err_and(actup_core::Error::is_environment_error),
+        "{result:?}"
+    );
+    let requests = server.received_requests().await.unwrap_or_default();
+    assert!(
+        requests
+            .iter()
+            .all(|r| !r.url.path().contains("/branches/")),
+        "{requests:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn resolve_hex_branch_name_wins_over_commit() -> Result<(), Box<dyn std::error::Error>> {
     let server = MockServer::start().await;
     mount_not_found(&server, "/repos/o/r/git/ref/tags/deadbee").await;

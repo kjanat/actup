@@ -362,26 +362,38 @@ impl Provider for GitHubProvider {
                 "resolving ref to SHA"
             );
 
+            if version::Version::parse(&ref_name).is_sha() {
+                let sha = self
+                    .client
+                    .get_commit(&owner, &repo_name, &ref_name)
+                    .await?
+                    .sha;
+                return Sha40::new(&sha).ok_or_else(|| actup_core::Error::Internal {
+                    context: "resolve_ref_to_sha".to_string(),
+                    message: format!("GitHub returned invalid SHA: {sha}"),
+                    source: None,
+                });
+            }
+
             // Try as a tag first
             let git_ref = self
                 .client
                 .get_ref(&owner, &repo_name, &format!("tags/{ref_name}"))
                 .await;
 
-            let sha = if let Ok(r) = git_ref {
-                if r.object.object_type == "tag" {
+            let sha = match git_ref {
+                Ok(r) if r.object.object_type == "tag" => {
                     // Annotated tag - need to dereference to get commit SHA
                     let tag_obj = self
                         .client
                         .get_tag_object(&owner, &repo_name, &r.object.sha)
                         .await?;
                     tag_obj.object.sha
-                } else {
-                    // Lightweight tag or commit - SHA is already the commit
-                    r.object.sha
                 }
-            } else {
-                match self.client.get_branch(&owner, &repo_name, &ref_name).await {
+                // Lightweight tag or commit - SHA is already the commit
+                Ok(r) => r.object.sha,
+                Err(e) if e.is_environment_error() => return Err(e),
+                Err(_) => match self.client.get_branch(&owner, &repo_name, &ref_name).await {
                     Ok(branch) => branch.commit.sha,
                     Err(actup_core::Error::NotFound { .. })
                         if actup_core::version::is_short_sha(&ref_name) =>
@@ -392,7 +404,7 @@ impl Provider for GitHubProvider {
                             .sha
                     }
                     Err(e) => return Err(e),
-                }
+                },
             };
 
             Sha40::new(&sha).ok_or_else(|| actup_core::Error::Internal {
