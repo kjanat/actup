@@ -37,8 +37,8 @@ actup-providers       = { path = "crates/providers", version = "0.1.0" }
 anstream             = "1"      # colour-aware streams
 async-trait          = "0.1"    # async trait impls
 base64               = "0.23"   # encoding
-cc                   = "1.2"
-clap_complete        = "4.5"    # completions
+cc                   = "1.12"
+clap_complete        = "4.6"    # completions
 dashmap              = "6"      # concurrency
 dirs                 = "7"      # paths
 futures              = "0.3"    # async
@@ -69,7 +69,7 @@ wiremock             = "0.6"    # mocking
 zed_extension_api    = "0.7"    # zed extension
 
 [workspace.dependencies.clap]  # CLI
-version  = "4.5"
+version  = "4.6"
 features = ["derive", "env", "wrap_help"]
 
 [workspace.dependencies.commitish]  # GitHub Actions ref resolution
