@@ -1,0 +1,4 @@
+#:schema https://www.schemastore.org/cargo-config.json
+
+[net]
+git-fetch-with-cli = true

@@ -35,6 +35,8 @@ jobs:
         with: { persist-credentials: false }
 
       - run: rustup toolchain install
+      - uses: $/.github/actions/commitish-access
+        with: { token: "${{ secrets.COMMITISH_READ_TOKEN }}" }
 
       - name: Check the licence files of every crate the release publishes
         run: |

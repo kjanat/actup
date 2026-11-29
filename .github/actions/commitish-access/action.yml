@@ -1,0 +1,18 @@
+name: commitish access
+description: |
+  Let cargo fetch the private kjanat/commitish git dependency: git sends the
+  token for that repository, and cargo fetches git dependencies through the
+  git command line.
+inputs:
+  token:
+    description: Token that can read kjanat/commitish
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        TOKEN: ${{ inputs.token }}
+      run: |
+        git config --global "url.https://x-access-token:${TOKEN}@github.com/kjanat/commitish.insteadOf" https://github.com/kjanat/commitish
+        cp .cargo/ci.toml .cargo/local.toml
