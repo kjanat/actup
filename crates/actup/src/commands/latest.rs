@@ -459,6 +459,7 @@ pub async fn run(
     };
 
     let mut result = lookup_result(provider, &query, versions, &found);
+    let mut exit_code = CliExitCode::Success;
     if let (Some(requested), Some(outcome)) = (query.constraint.as_deref(), &found.selection)
         && matches!(
             outcome,
@@ -478,6 +479,7 @@ pub async fn run(
             }
             Err(e) if e.is_environment_error() => {
                 result.why_no_ref_was_selected = Some(actup_core::error::chain(&e));
+                exit_code = CliExitCode::EnvironmentError;
             }
             Err(_) if found.latest.is_none() => {
                 return report_that_no_versions_were_found(&query);
@@ -501,7 +503,7 @@ pub async fn run(
         },
     }
 
-    CliExitCode::Success
+    exit_code
 }
 
 #[cfg(test)]

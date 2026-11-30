@@ -195,7 +195,7 @@ async fn latest_prints_exact_versions_and_unmatched_constraints() -> TestResult 
     }
 
     let output = repo.run(&["o/tagged@flaky"]).await?;
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
     assert_eq!(
         stdout(&output)?,
         format!(
