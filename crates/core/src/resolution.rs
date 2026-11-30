@@ -462,7 +462,11 @@ pub fn check_action(
     let rule = &PlainGitTagsBeforeBranchesRule;
     let mut status = classify(action_ref, versions, config, rule).0;
     let safety_check = matches!(&status, CheckStatus::Outdated { target, .. }
-        if major_current_sha(action_ref, versions, rule).is_some_and(|sha| sha != target.sha()));
+    if match commit_of_tracked_major_ref(action_ref, versions, rule) {
+        CommitOfTrackedMajorRef::RefIsNotATrackedMajorRef => false,
+        CommitOfTrackedMajorRef::SelectedFromTheListing(sha) => sha != target.sha(),
+        CommitOfTrackedMajorRef::TheListingCannotDecide => true,
+    });
     let policy = config.policy_for(action_ref);
     let current = if action_ref.is_sha() {
         versions
@@ -492,20 +496,46 @@ pub fn check_action(
     CheckResult::described(action_ref, status, versions, config, rule, None)
 }
 
-/// Only major tags (and pins on them) need ancestry rather than version ordering.
-fn major_current_sha(
+/// The commit a listed major tag ref, or a pin on a major tag's commit, runs.
+///
+/// Only these refs need ancestry rather than version ordering.
+enum CommitOfTrackedMajorRef {
+    RefIsNotATrackedMajorRef,
+    SelectedFromTheListing(String),
+    TheListingCannotDecide,
+}
+
+fn commit_of_tracked_major_ref(
     action: &ActionRef,
     versions: &version::Set,
     rule: &dyn RefNameResolutionRule,
-) -> Option<String> {
+) -> CommitOfTrackedMajorRef {
     let selection = select_listed_ref(action, versions, rule);
-    let sha = selection.selected()?.commit_sha();
-    let tracked = if action.is_sha() {
-        versions.major_tags().values().any(|tag| tag.sha() == sha)
-    } else {
-        version::Version::parse(action.ref_str()).is_major_only()
-    };
-    tracked.then(|| sha.to_owned())
+    if action.is_sha() {
+        return match selection.selected() {
+            Some(selected)
+                if versions
+                    .major_tags()
+                    .values()
+                    .any(|tag| tag.sha() == selected.commit_sha()) =>
+            {
+                CommitOfTrackedMajorRef::SelectedFromTheListing(selected.commit_sha().to_owned())
+            }
+            _ => CommitOfTrackedMajorRef::RefIsNotATrackedMajorRef,
+        };
+    }
+    if !version::Version::parse(action.ref_str()).is_major_only() {
+        return CommitOfTrackedMajorRef::RefIsNotATrackedMajorRef;
+    }
+    match selection.selected() {
+        Some(selected) => {
+            CommitOfTrackedMajorRef::SelectedFromTheListing(selected.commit_sha().to_owned())
+        }
+        None if versions.has_exact_tag(action.ref_str()) => {
+            CommitOfTrackedMajorRef::TheListingCannotDecide
+        }
+        None => CommitOfTrackedMajorRef::RefIsNotATrackedMajorRef,
+    }
 }
 
 /// The ref `action` names in the refs `versions` lists, under `rule`.
@@ -631,7 +661,12 @@ fn reconcile_major_tag<'a>(
         let Some(target) = selected else {
             return status;
         };
-        if let Some(sha) = major_current_sha(action, versions, provider.ref_name_resolution_rule())
+        let current_sha = match commit_the_tracked_major_ref_runs(action, versions, provider).await
+        {
+            Ok(sha) => sha,
+            Err(status) => return status,
+        };
+        if let Some(sha) = current_sha
             && sha != target.sha()
         {
             let relation = if target.sha() == latest.sha()
@@ -649,6 +684,31 @@ fn reconcile_major_tag<'a>(
             }
         }
         status_for_verified_target(action, versions, &current, target, policy, status)
+    })
+}
+
+/// The commit of [`commit_of_tracked_major_ref`], from `provider` when the listing cannot decide.
+fn commit_the_tracked_major_ref_runs<'a>(
+    action: &'a ActionRef,
+    versions: &'a version::Set,
+    provider: &'a dyn provider::Provider,
+) -> BoxFuture<'a, Result<Option<String>, CheckStatus>> {
+    Box::pin(async move {
+        match commit_of_tracked_major_ref(action, versions, provider.ref_name_resolution_rule()) {
+            CommitOfTrackedMajorRef::RefIsNotATrackedMajorRef => Ok(None),
+            CommitOfTrackedMajorRef::SelectedFromTheListing(sha) => Ok(Some(sha)),
+            CommitOfTrackedMajorRef::TheListingCannotDecide => provider
+                .resolve_ref_to_sha(&action.to_repo_id().without_subpath(), action.ref_str())
+                .await
+                .map(|sha| Some(sha.to_string()))
+                .map_err(|error| {
+                    ancestry_unknown(format!(
+                        "cannot resolve the commit of {}; reference retained: {}",
+                        action.ref_str(),
+                        crate::error::chain(&error)
+                    ))
+                }),
+        }
     })
 }
 
@@ -1169,6 +1229,27 @@ mod tests {
         comparison: crate::Result<provider::CommitRelation>,
         comparisons: std::sync::atomic::AtomicUsize,
         calls: std::sync::atomic::AtomicUsize,
+        rule: &'static dyn RefNameResolutionRule,
+    }
+
+    /// A host rule that tries `refs/<ref>` first and finds no listing that shows it.
+    struct RefsSlashRefIsNeverListed;
+
+    impl RefNameResolutionRule for RefsSlashRefIsNeverListed {
+        fn select_ref_from_snapshot(
+            &self,
+            _repository: &crate::ActionRepoId,
+            _consumer_kind: RefConsumerKind,
+            requested_ref: &str,
+            _snapshot: &crate::ref_resolution::RepositoryRefSnapshot,
+        ) -> RefSelectionOutcome {
+            crate::ref_resolution::FullRefName::new(format!("refs/{requested_ref}")).map_or(
+                RefSelectionOutcome::RequestIsOutsideWhatThisRuleCovers {
+                    reason: "not a ref name",
+                },
+                RefSelectionOutcome::SnapshotIsMissingRefNeededToDecide,
+            )
+        }
     }
 
     impl ResolveMockProvider {
@@ -1186,6 +1267,7 @@ mod tests {
                 comparison: Ok(provider::CommitRelation::Behind),
                 comparisons: std::sync::atomic::AtomicUsize::new(0),
                 calls: std::sync::atomic::AtomicUsize::new(0),
+                rule: &PlainGitTagsBeforeBranchesRule,
             }
         }
     }
@@ -1197,6 +1279,10 @@ mod tests {
 
         fn host(&self) -> &'static str {
             "github.com"
+        }
+
+        fn ref_name_resolution_rule(&self) -> &dyn RefNameResolutionRule {
+            self.rule
         }
 
         fn get_versions(
@@ -3786,6 +3872,74 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn an_undecided_major_tag_gets_its_commit_from_the_provider_before_an_update() {
+        let major = make_version_info("v6", &"c".repeat(40));
+        let release = make_version_info("v6.0.2", &"b".repeat(40));
+        let versions = make_version_set(
+            vec![major.clone(), release.clone()],
+            Some(release.clone()),
+            HashMap::from([(6, release)]),
+            HashMap::from([(6, major)]),
+        );
+        let action = ActionRef::simple("o", "r", "v6");
+        let config = major_policy_config("exact", "keep", "latest");
+
+        let mut ahead =
+            ResolveMockProvider::with(Resolve::To("cccccccccccccccccccccccccccccccccccccccc"));
+        ahead.rule = &RefsSlashRefIsNeverListed;
+        ahead.comparison = Ok(provider::CommitRelation::Ahead);
+        let result = check_action_with_provider(&action, &versions, &config, &ahead).await;
+        assert!(
+            matches!(result.status(), CheckStatus::Mismatch { .. }),
+            "{:?}",
+            result.status()
+        );
+        assert!(ahead.calls.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+        assert_eq!(
+            ahead.comparisons.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        let mut offline = ResolveMockProvider::with(Resolve::Offline);
+        offline.rule = &RefsSlashRefIsNeverListed;
+        let result = check_action_with_provider(&action, &versions, &config, &offline).await;
+        assert!(
+            matches!(
+                result.status(),
+                CheckStatus::Unresolvable {
+                    is_environment_error: true,
+                    ..
+                }
+            ),
+            "{:?}",
+            result.status()
+        );
+        assert_eq!(
+            offline
+                .comparisons
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+
+        assert!(matches!(
+            commit_of_tracked_major_ref(&action, &versions, &RefsSlashRefIsNeverListed),
+            CommitOfTrackedMajorRef::TheListingCannotDecide
+        ));
+        assert!(matches!(
+            commit_of_tracked_major_ref(&action, &versions, &PlainGitTagsBeforeBranchesRule),
+            CommitOfTrackedMajorRef::SelectedFromTheListing(sha) if sha == "c".repeat(40)
+        ));
+        assert!(matches!(
+            commit_of_tracked_major_ref(
+                &ActionRef::simple("o", "r", "v6.0.2"),
+                &versions,
+                &RefsSlashRefIsNeverListed
+            ),
+            CommitOfTrackedMajorRef::RefIsNotATrackedMajorRef
+        ));
     }
 
     #[tokio::test]
