@@ -362,6 +362,11 @@ struct Lookup {
 enum Found {
     Status(CheckStatus),
     Floating(policy::Branch),
+    ListedSemverTagThatAnotherRefMayShadow {
+        current: version::Version,
+        target: Arc<version::Info>,
+        track: policy::Track,
+    },
 }
 
 /// Check action using pre-fetched versions and provider ref resolution.
@@ -396,6 +401,23 @@ pub fn check_action_with_provider<'a>(
                 (_, Found::Status(status)) => status,
                 (_, Found::Floating(branch_policy)) => {
                     status_for_non_semver(action_ref.ref_str(), branch_policy, sha.as_str())
+                }
+                (
+                    _,
+                    Found::ListedSemverTagThatAnotherRefMayShadow {
+                        current,
+                        target,
+                        track,
+                    },
+                ) => {
+                    if is_current(&current, Some(sha.as_str()), &target, track, versions) {
+                        CheckStatus::UpToDate
+                    } else {
+                        CheckStatus::Outdated {
+                            current: action_ref.ref_str().to_string(),
+                            target,
+                        }
+                    }
                 }
             },
             Err(e) if e.is_environment_error() => CheckStatus::Unresolvable {
@@ -531,15 +553,27 @@ fn commit_of_tracked_major_ref(
     if !version::Version::parse(action.ref_str()).is_major_only() {
         return CommitOfTrackedMajorRef::RefIsNotATrackedMajorRef;
     }
-    match selection.selected() {
-        Some(selected) => {
+    let listed_tag_sha = versions
+        .tag(action.ref_str())
+        .map(|tag| tag.sha().to_owned());
+    match (&selection, listed_tag_sha) {
+        (RefSelectionOutcome::Selected(selected), _) => {
             CommitOfTrackedMajorRef::SelectedFromTheListing(selected.commit_sha().to_owned())
         }
-        None if versions.has_exact_tag(action.ref_str()) => {
+        (_, None) => CommitOfTrackedMajorRef::RefIsNotATrackedMajorRef,
+        (outcome, Some(_)) if the_listing_cannot_decide(outcome) => {
             CommitOfTrackedMajorRef::TheListingCannotDecide
         }
-        None => CommitOfTrackedMajorRef::RefIsNotATrackedMajorRef,
+        (_, Some(sha)) => CommitOfTrackedMajorRef::SelectedFromTheListing(sha),
     }
+}
+
+const fn the_listing_cannot_decide(outcome: &RefSelectionOutcome) -> bool {
+    matches!(
+        outcome,
+        RefSelectionOutcome::SnapshotIsMissingRefNeededToDecide(_)
+            | RefSelectionOutcome::SnapshotIsMissingObjectNeededToDecide(_)
+    )
 }
 
 /// The ref `action` names in the refs `versions` lists, under `rule`.
@@ -816,7 +850,33 @@ fn classify(
         return (status_for_no_target(&current), None);
     };
 
-    let current_sha = versions.tag(ref_str).map(|t| t.sha());
+    let listed_tag = versions.tag(ref_str);
+    let listed_tag_selection = listed_tag.map(|_| selection());
+    let current_sha = match (listed_tag, listed_tag_selection.as_ref()) {
+        (None, _) => None,
+        (Some(_), Some(RefSelectionOutcome::Selected(selected))) => Some(selected.commit_sha()),
+        (Some(_), Some(outcome)) if the_listing_cannot_decide(outcome) => {
+            return (
+                CheckStatus::Unresolvable {
+                    reason: format!("the ref listing cannot tell which ref '{ref_str}' names"),
+                    is_environment_error: true,
+                },
+                Some(Lookup {
+                    found: Found::ListedSemverTagThatAnotherRefMayShadow {
+                        current,
+                        target,
+                        track: policy.track,
+                    },
+                    missing: CheckStatus::Unresolvable {
+                        reason: format!("ref '{ref_str}' not found"),
+                        is_environment_error: false,
+                    },
+                    commit: None,
+                }),
+            );
+        }
+        (Some(tag), _) => Some(tag.sha()),
+    };
     if is_current(&current, current_sha, &target, policy.track, versions) {
         if current_sha.is_some() {
             return (CheckStatus::UpToDate, None);
@@ -1240,6 +1300,21 @@ mod tests {
 
     /// A host rule that tries `refs/<ref>` first and finds no listing that shows it.
     struct RefsSlashRefIsNeverListed;
+
+    /// A host rule under which no listed ref matches any request.
+    struct NoListedRefMatches;
+
+    impl RefNameResolutionRule for NoListedRefMatches {
+        fn select_ref_from_snapshot(
+            &self,
+            _repository: &crate::ActionRepoId,
+            _consumer_kind: RefConsumerKind,
+            _requested_ref: &str,
+            _snapshot: &crate::ref_resolution::RepositoryRefSnapshot,
+        ) -> RefSelectionOutcome {
+            RefSelectionOutcome::NoMatchingRefExists
+        }
+    }
 
     impl RefNameResolutionRule for RefsSlashRefIsNeverListed {
         fn select_ref_from_snapshot(
@@ -3939,6 +4014,10 @@ mod tests {
             CommitOfTrackedMajorRef::SelectedFromTheListing(sha) if sha == "c".repeat(40)
         ));
         assert!(matches!(
+            commit_of_tracked_major_ref(&action, &versions, &NoListedRefMatches),
+            CommitOfTrackedMajorRef::SelectedFromTheListing(sha) if sha == "c".repeat(40)
+        ));
+        assert!(matches!(
             commit_of_tracked_major_ref(
                 &ActionRef::simple("o", "r", "v6.0.2"),
                 &versions,
@@ -3946,6 +4025,55 @@ mod tests {
             ),
             CommitOfTrackedMajorRef::RefIsNotATrackedMajorRef
         ));
+    }
+
+    #[tokio::test]
+    async fn a_listed_semver_tag_waits_for_the_provider_when_another_ref_may_shadow_it() {
+        let release = make_version_info("v6.0.2", &"a".repeat(40));
+        let versions = make_version_set(
+            vec![release.clone()],
+            Some(release.clone()),
+            HashMap::from([(6, release)]),
+            HashMap::new(),
+        );
+        let action = ActionRef::simple("o", "r", "v6.0.2");
+        let config = Config::default();
+
+        let mut offline = ResolveMockProvider::with(Resolve::Offline);
+        offline.rule = &RefsSlashRefIsNeverListed;
+        let result = check_action_with_provider(&action, &versions, &config, &offline).await;
+        assert!(
+            matches!(
+                result.status(),
+                CheckStatus::Unresolvable {
+                    is_environment_error: true,
+                    ..
+                }
+            ),
+            "{:?}",
+            result.status()
+        );
+
+        let mut same_commit =
+            ResolveMockProvider::with(Resolve::To("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        same_commit.rule = &RefsSlashRefIsNeverListed;
+        let result = check_action_with_provider(&action, &versions, &config, &same_commit).await;
+        assert_eq!(result.status(), &CheckStatus::UpToDate);
+
+        assert_eq!(
+            same_commit.calls.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        let mut missing = ResolveMockProvider::with(Resolve::Missing);
+        let rules: [&'static dyn RefNameResolutionRule; 2] =
+            [&PlainGitTagsBeforeBranchesRule, &NoListedRefMatches];
+        for rule in rules {
+            missing.rule = rule;
+            let result = check_action_with_provider(&action, &versions, &config, &missing).await;
+            assert_eq!(result.status(), &CheckStatus::UpToDate);
+        }
+        assert_eq!(missing.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
