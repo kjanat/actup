@@ -821,6 +821,9 @@ const branchProvider = {
 	async getVersions(host, owner, repo) {
 		return { ...(await mockProvider.getVersions(host, owner, repo)), defaultBranch: { name: 'main', sha: 'c'.repeat(40) } };
 	},
+	async resolveRefToSha(host, owner, repo, ref) {
+		return ref === 'main' ? 'c'.repeat(40) : mockProvider.resolveRefToSha(host, owner, repo, ref);
+	},
 };
 const labelYaml = `\
 jobs:
