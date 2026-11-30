@@ -350,6 +350,16 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      - name: Remove the commitish sources and build output before rust-cache saves
+        if: always()
+        shell: bash
+        run: |
+          cargo_home="${CARGO_HOME:-${HOME}/.cargo}"
+          rm -rf "${cargo_home}"/git/db/commitish-* "${cargo_home}"/git/checkouts/commitish-*
+          if [[ -d target ]]; then
+            find target -depth -name '*commitish*' -exec rm -rf {} +
+          fi
+
   publish-npm:
     name: Publish to npm
     needs: [release, npm-verify, version]

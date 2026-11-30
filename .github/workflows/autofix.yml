@@ -27,3 +27,12 @@ jobs:
             run: kprint fmt --allow-no-files --diff --excludes .github --fail-on-change
             continue-on-error: ${{ github.event.pull_request.stack == null }}
       - uses: autofix-ci/action@c5b2d67aa2274e7b5a18224e8171550871fc7e4a # v1.3.4
+      - name: Remove the commitish sources and build output before rust-cache saves
+        if: always()
+        shell: bash
+        run: |
+          cargo_home="${CARGO_HOME:-${HOME}/.cargo}"
+          rm -rf "${cargo_home}"/git/db/commitish-* "${cargo_home}"/git/checkouts/commitish-*
+          if [[ -d target ]]; then
+            find target -depth -name '*commitish*' -exec rm -rf {} +
+          fi
