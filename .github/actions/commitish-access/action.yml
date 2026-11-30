@@ -1,8 +1,8 @@
 name: commitish access
 description: |
-  Let cargo fetch the private kjanat/commitish git dependency: git sends the
-  token for that repository, and cargo fetches git dependencies through the
-  git command line.
+  Fetch the cargo dependencies of the workspace, the private kjanat/commitish
+  git dependency among them. Only the fetch sees the token, through git's
+  environment configuration, and later steps build from the fetched sources.
 inputs:
   token:
     description: Token that can read kjanat/commitish
@@ -12,7 +12,8 @@ runs:
   steps:
     - shell: bash
       env:
-        TOKEN: ${{ inputs.token }}
-      run: |
-        git config --global "url.https://x-access-token:${TOKEN}@github.com/kjanat/commitish.insteadOf" https://github.com/kjanat/commitish
-        cp .cargo/ci.toml .cargo/local.toml
+        CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+        GIT_CONFIG_COUNT: "1"
+        GIT_CONFIG_KEY_0: url.https://x-access-token:${{ inputs.token }}@github.com/kjanat/commitish.insteadOf
+        GIT_CONFIG_VALUE_0: https://github.com/kjanat/commitish
+      run: cargo fetch --locked
