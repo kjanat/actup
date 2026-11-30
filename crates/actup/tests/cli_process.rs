@@ -292,7 +292,7 @@ async fn latest_neutralizes_terminal_controls_in_a_provider_sha() -> TestResult 
     Ok(())
 }
 
-fn mark_every_cached_listing_complete(dir: &Path) -> TestResult {
+fn mark_the_cached_listing_complete(cache_entry: &Path) -> TestResult {
     fn mark(value: &mut serde_json::Value) -> bool {
         let mut marked = value
             .get_mut("ref_listing_completeness")
@@ -308,28 +308,11 @@ fn mark_every_cached_listing_complete(dir: &Path) -> TestResult {
         }
         marked
     }
-    let mut marked = 0;
-    let mut pending = vec![dir.to_path_buf()];
-    while let Some(dir) = pending.pop() {
-        for entry in fs::read_dir(dir)? {
-            let path = entry?.path();
-            if path.is_dir() {
-                pending.push(path);
-                continue;
-            }
-            let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&fs::read(&path)?)
-            else {
-                continue;
-            };
-            if mark(&mut value) {
-                fs::write(&path, serde_json::to_vec(&value)?)?;
-                marked += 1;
-            }
-        }
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(cache_entry)?)?;
+    if !mark(&mut value) {
+        return Err("the cache entry holds no ref listing".into());
     }
-    if marked == 0 {
-        return Err("no cached listing found".into());
-    }
+    fs::write(cache_entry, serde_json::to_vec(&value)?)?;
     Ok(())
 }
 
@@ -344,10 +327,18 @@ async fn latest_asks_the_provider_for_a_ref_a_cached_listing_lacks() -> TestResu
         .mount(&server)
         .await;
     let repo = Repo::with_config(&server, &[], "")?;
+    let cache_dir = repo.path().join("lookup-cache");
+    let config = fs::read_to_string(&repo.config)?;
+    fs::write(
+        &repo.config,
+        format!("{config}\n[cache]\npath = '{}'\n", cache_dir.display()),
+    )?;
 
     let output = repo.run(&["o/untagged@main"]).await?;
     assert_eq!(output.status.code(), Some(0), "{output:?}");
-    mark_every_cached_listing_complete(repo.path())?;
+    mark_the_cached_listing_complete(&cache_dir.join(actup_core::cache::entry_file_name(
+        &format!("github::{HOST}/o/untagged"),
+    )))?;
 
     let output = repo.run(&["o/untagged@created-after-caching"]).await?;
     assert_eq!(output.status.code(), Some(0), "{output:?}");
