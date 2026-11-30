@@ -800,10 +800,8 @@ fn classify(
         return classify_non_semver(ref_str, policy.branch, &selection(), versions);
     }
 
-    if !versions.has_exact_tag(ref_str)
-        && let Some(head) = versions.branch_sha(ref_str)
-    {
-        return (status_for_non_semver(ref_str, policy.branch, head), None);
+    if !versions.has_exact_tag(ref_str) && versions.branch_sha(ref_str).is_some() {
+        return classify_non_semver(ref_str, policy.branch, &selection(), versions);
     }
 
     let Some(target) = find_best_target(versions, &current, policy) else {
@@ -3940,6 +3938,41 @@ mod tests {
             ),
             CommitOfTrackedMajorRef::RefIsNotATrackedMajorRef
         ));
+    }
+
+    #[tokio::test]
+    async fn a_branch_named_like_a_version_follows_the_host_rule() {
+        let release = make_version_info("v1.0.0", &"a".repeat(40));
+        let versions = with_branch(
+            make_version_set(
+                vec![release.clone()],
+                Some(release.clone()),
+                HashMap::from([(1, release)]),
+                HashMap::new(),
+            ),
+            "v2",
+        );
+        let action = ActionRef::simple("o", "r", "v2");
+        let config = Config::default();
+        let branch_policy = config.policy_for(&action).branch;
+
+        let local = ResolveMockProvider::with(Resolve::Offline);
+        let result = check_action_with_provider(&action, &versions, &config, &local).await;
+        assert_eq!(
+            result.status(),
+            &status_for_non_semver("v2", branch_policy, &"b".repeat(40))
+        );
+        assert_eq!(local.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let provider_sha = "dddddddddddddddddddddddddddddddddddddddd";
+        let mut undecided = ResolveMockProvider::with(Resolve::To(provider_sha));
+        undecided.rule = &RefsSlashRefIsNeverListed;
+        let result = check_action_with_provider(&action, &versions, &config, &undecided).await;
+        assert_eq!(
+            result.status(),
+            &status_for_non_semver("v2", branch_policy, provider_sha)
+        );
+        assert_eq!(undecided.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
