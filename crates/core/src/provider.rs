@@ -11,7 +11,7 @@ use crate::{
     ActionRepoId, CachingProvider, Config, Error, Registration, Result, Retention,
     compat::{BoxFuture, MaybeSend, MaybeSync},
     effective_host,
-    ref_resolution::{PlainGitTagsBeforeBranchesRule, RefNameResolutionRule},
+    ref_resolution::{PlainGitTagsBeforeBranchesRule, RefConsumerKind, RefNameResolutionRule},
     resolve_default_host, validate_no_duplicate_presets, version,
 };
 
@@ -659,6 +659,18 @@ pub trait Provider: MaybeSend + MaybeSync {
         self.resolve_ref_to_sha(repo, ref_name)
     }
 
+    /// Resolve `ref_name` to the commit this host runs for a `uses:` of `consumer_kind`.
+    ///
+    /// The lookup order follows [`Provider::ref_name_resolution_rule`].
+    fn resolve_ref_to_the_commit_the_host_runs(
+        &self,
+        repo: &ActionRepoId,
+        _consumer_kind: RefConsumerKind,
+        ref_name: &str,
+    ) -> BoxFuture<'_, Result<Sha40>> {
+        self.resolve_ref_to_sha(repo, ref_name)
+    }
+
     /// Compare immutable commit SHAs. Unsupported providers return `Unknown`.
     fn compare_commits(
         &self,
@@ -746,6 +758,15 @@ where
         ref_name: &str,
     ) -> BoxFuture<'_, Result<Sha40>> {
         (**self).refresh_ref_to_sha(repo, ref_name)
+    }
+
+    fn resolve_ref_to_the_commit_the_host_runs(
+        &self,
+        repo: &ActionRepoId,
+        consumer_kind: RefConsumerKind,
+        ref_name: &str,
+    ) -> BoxFuture<'_, Result<Sha40>> {
+        (**self).resolve_ref_to_the_commit_the_host_runs(repo, consumer_kind, ref_name)
     }
 
     fn compare_commits(
@@ -1037,6 +1058,17 @@ impl Provider for Deferred {
         ref_name: &str,
     ) -> BoxFuture<'_, Result<Sha40>> {
         self.call(|provider| provider.resolve_ref_to_sha(repo, ref_name))
+    }
+
+    fn resolve_ref_to_the_commit_the_host_runs(
+        &self,
+        repo: &ActionRepoId,
+        consumer_kind: RefConsumerKind,
+        ref_name: &str,
+    ) -> BoxFuture<'_, Result<Sha40>> {
+        self.call(|provider| {
+            provider.resolve_ref_to_the_commit_the_host_runs(repo, consumer_kind, ref_name)
+        })
     }
 
     fn refresh_ref_to_sha(
@@ -1676,6 +1708,10 @@ mod tests {
         assert!(matches!(error, Err(Error::Auth { .. })), "{error:?}");
         let error = codeberg.refresh_ref_to_sha(&repo, "v1").await;
         assert!(matches!(error, Err(Error::Auth { .. })), "{error:?}");
+        let error = codeberg
+            .resolve_ref_to_the_commit_the_host_runs(&repo, RefConsumerKind::StepLevelAction, "v1")
+            .await;
+        assert!(matches!(error, Err(Error::Auth { .. })), "{error:?}");
         assert!(matches!(
             codeberg.search_actions("lint").await,
             Err(Error::Auth { .. })
@@ -1685,6 +1721,20 @@ mod tests {
             Err(Error::Auth { .. })
         ));
         assert_eq!(codeberg.cache_namespace(), "gitea");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_boxed_provider_forwards_the_host_order_lookup() -> TestResult {
+        let boxed: Box<dyn Provider> = Box::new(MockProvider::new(Kind::GitHub, "github.com"));
+        let sha = Provider::resolve_ref_to_the_commit_the_host_runs(
+            &boxed,
+            &ActionRepoId::simple("o", "r"),
+            RefConsumerKind::JobLevelReusableWorkflow,
+            "v1",
+        )
+        .await?;
+        assert_eq!(sha.as_str(), "a".repeat(40));
         Ok(())
     }
 

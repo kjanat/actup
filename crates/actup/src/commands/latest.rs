@@ -535,7 +535,14 @@ pub async fn run(
     if let (Some(requested), Some(outcome)) = (query.constraint.as_deref(), &found.selection)
         && the_provider_must_decide(outcome, versions)
     {
-        match provider.resolve_ref_to_sha(&repo_id, requested).await {
+        match provider
+            .resolve_ref_to_the_commit_the_host_runs(
+                &repo_id,
+                RefConsumerKind::of(&action_ref),
+                requested,
+            )
+            .await
+        {
             Ok(sha) => {
                 result.why_no_ref_was_selected = None;
                 result.provider_lookup_after_incomplete_listing = Some(ProviderLookupOutput {

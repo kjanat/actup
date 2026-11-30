@@ -384,7 +384,11 @@ pub fn check_action_with_provider<'a>(
 
         let repo_id = action_ref.to_repo_id().without_subpath();
         let resolved = provider
-            .resolve_ref_to_sha(&repo_id, action_ref.ref_str())
+            .resolve_ref_to_the_commit_the_host_runs(
+                &repo_id,
+                RefConsumerKind::of(action_ref),
+                action_ref.ref_str(),
+            )
             .await;
         let status = match &resolved {
             Ok(sha) => match (lookup.commit, lookup.found) {
@@ -698,7 +702,11 @@ fn commit_the_tracked_major_ref_runs<'a>(
             CommitOfTrackedMajorRef::RefIsNotATrackedMajorRef => Ok(None),
             CommitOfTrackedMajorRef::SelectedFromTheListing(sha) => Ok(Some(sha)),
             CommitOfTrackedMajorRef::TheListingCannotDecide => provider
-                .resolve_ref_to_sha(&action.to_repo_id().without_subpath(), action.ref_str())
+                .resolve_ref_to_the_commit_the_host_runs(
+                    &action.to_repo_id().without_subpath(),
+                    RefConsumerKind::of(action),
+                    action.ref_str(),
+                )
                 .await
                 .map(|sha| Some(sha.to_string()))
                 .map_err(|error| {
