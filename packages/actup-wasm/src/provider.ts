@@ -2,7 +2,7 @@
  * Default fetch()-based GitHub provider.
  *
  * Implements the {@link ActupProvider} interface using the GitHub REST API.
- * Works in browsers, Node.js 18+, Bun, Deno, and Cloudflare Workers — any
+ * Works in browsers, Node.js 22+, Bun, Deno, and Cloudflare Workers — any
  * runtime with a global `fetch`.
  *
  * @module

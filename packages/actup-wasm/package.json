@@ -31,5 +31,5 @@
 		"typecheck": "tsc --noEmit"
 	},
 	"devDependencies": { "@types/node": "catalog:", "typescript": "catalog:" },
-	"engines": { "node": ">=18" }
+	"engines": { "node": ">=22" }
 }

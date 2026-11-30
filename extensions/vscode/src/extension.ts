@@ -1,11 +1,5 @@
 import * as vscode from 'vscode';
-import {
-	type Executable,
-	LanguageClient,
-	type LanguageClientOptions,
-	type ServerOptions,
-	TransportKind,
-} from 'vscode-languageclient/node.js';
+import { type Executable, LanguageClient, type LanguageClientOptions, type ServerOptions, TransportKind } from 'vscode-languageclient/node';
 import { configPathSetting, initializationOptions, restartsServer } from './settings.ts';
 
 let client: LanguageClient | undefined;

@@ -7,14 +7,14 @@
 		"packages": ["extensions/*", "languages/*", "languages/*/schema/*", "packages/*"],
 		"catalog": {
 			"@eslint/js": "^10.0.1",
-			"@stylistic/eslint-plugin": "^5.10.0",
-			"@types/node": "^24.0.0",
-			"@vscode/vsce": "^3.9.1",
-			"eslint": "^10.2.1",
-			"tsdown": "^0.21.10",
+			"@stylistic/eslint-plugin": "^6.0.1",
+			"@types/node": "^26.6.11",
+			"@vscode/vsce": "^4.1.1",
+			"eslint": "^10.16.0",
+			"tsdown": "^0.23.7",
 			"typescript": "^6.0.3",
-			"typescript-eslint": "^8.59.0",
-			"vscode-languageclient": "^9.0.1"
+			"typescript-eslint": "^8.74.0",
+			"vscode-languageclient": "^12.0.0"
 		}
 	},
 	"scripts": {
@@ -26,6 +26,5 @@
 	},
 	"devDependencies": { "@kjanat/dreamcli": "latest", "@types/bun": "latest", "sort-package-json": "latest", "tombi": "latest" },
 	"peerDependencies": { "jsonc-parser": "^3.3.1" },
-	"packageManager": "bun@1.4.5",
-	"patchedDependencies": { "tree-sitter@0.25.0": "patches/tree-sitter@0.25.0.patch" }
+	"packageManager": "bun@1.4.5"
 }

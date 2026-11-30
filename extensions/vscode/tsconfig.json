@@ -18,7 +18,8 @@
 		"verbatimModuleSyntax": true,
 		"allowImportingTsExtensions": true,
 		"emitDeclarationOnly": true,
-		"composite": true
+		"composite": true,
+		"types": ["node"]
 	},
 	"include": ["src/**/*.ts"],
 	"exclude": ["node_modules", ".vscode-test", "src/web"]

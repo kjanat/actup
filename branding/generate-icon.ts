@@ -227,7 +227,7 @@ function roundrectMaskArgs(canvasSize: number, radius: number): string[] {
 export const emitSchema = command('emit-schema')
 	.description('Write JSON schemas for this CLI next to generate-icon.ts and exit')
 	.action(async ({ out }) => {
-		const { generateInputSchema, generateSchema } = await import('@kjanat/dreamcli');
+		const { generateInputSchema, generateSchema } = await import('@kjanat/dreamcli/json-schema');
 		const { schema } = app;
 		await Promise.all([
 			Bun.write(`${import.meta.dir}/generate_icon.schema.json`, JSON.stringify(generateSchema(schema))),
@@ -237,7 +237,7 @@ export const emitSchema = command('emit-schema')
 	});
 
 export const app = cli(basename(argv[1]!) ?? 'generate-icon')
-	.packageJson()
+	.manifest()
 	.description('Rasterize an SVG logo onto a colored canvas (PNG output)')
 	.default(generateIcon)
 	.command(emitSchema);

@@ -1,7 +1,7 @@
 /**
  * actup-wasm — Parse and check GitHub Actions `uses:` refs.
  *
- * Works in Node.js 18+, Bun, Deno, and browsers.
+ * Works in Node.js 22+, Bun, Deno, and browsers.
  *
  * @example
  * ```ts
