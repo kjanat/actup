@@ -252,10 +252,15 @@ fn collect(listing: RefList, skipped_prefixes: &[&str]) -> RemoteRefs {
 
     for (name, advertised) in listing.refs {
         if name == "HEAD" {
-            if let Some(target) = advertised.symref_target {
-                let branch = target.strip_prefix(HEADS).unwrap_or(&target).to_string();
-                out.default_branch =
-                    Some(version::BranchInfo::new(branch, advertised.oid.to_hex()));
+            match advertised.symref_target {
+                Some(target) => {
+                    let branch = target.strip_prefix(HEADS).unwrap_or(&target).to_string();
+                    out.default_branch =
+                        Some(version::BranchInfo::new(branch, advertised.oid.to_hex()));
+                }
+                None => {
+                    out.other_refs.insert(name, advertised.oid.to_hex());
+                }
             }
             continue;
         }
@@ -401,13 +406,20 @@ mod tests {
     }
 
     #[test]
-    fn a_head_without_a_symref_target_leaves_the_default_branch_unset() -> TestResult {
+    fn a_head_without_a_symref_target_stays_listed_at_its_object() -> TestResult {
+        use actup_core::ref_resolution::{FullRefName, RefPresenceInSnapshot, RefTargetObjects};
+
         let refs = listing([("HEAD", direct(oid(0x11)?))]);
 
         let collected = collect(refs, &[]);
 
         assert!(collected.default_branch().is_none());
-        assert!(collected.other_refs.is_empty());
+        assert_eq!(collected.other_refs.get("HEAD"), Some(&oid(0x11)?.to_hex()));
+        let snapshot = collected.into_version_set().ref_snapshot();
+        assert_eq!(
+            snapshot.presence_of(&FullRefName::new("HEAD").ok_or("HEAD is a full ref name")?),
+            RefPresenceInSnapshot::Present(&RefTargetObjects::commit(oid(0x11)?.to_hex()))
+        );
         Ok(())
     }
 
