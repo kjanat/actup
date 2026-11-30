@@ -181,10 +181,11 @@ fn lookup<'a>(
             &versions.ref_snapshot(),
         )
     });
-    let no_listed_ref_matches_the_constraint = selection
-        .as_ref()
-        .is_none_or(|outcome| matches!(outcome, RefSelectionOutcome::NoMatchingRefExists));
-    if latest.is_none() && no_listed_ref_matches_the_constraint {
+    let no_ref_can_match_the_constraint = selection.as_ref().is_none_or(|outcome| {
+        matches!(outcome, RefSelectionOutcome::NoMatchingRefExists)
+            && !the_provider_must_decide(outcome, versions)
+    });
+    if latest.is_none() && no_ref_can_match_the_constraint {
         return None;
     }
     Some(Lookup {
@@ -192,6 +193,19 @@ fn lookup<'a>(
         latest_minor: latest_minor.map(Arc::as_ref),
         latest,
     })
+}
+
+/// Whether the provider decides which commit the requested ref names.
+///
+/// A listing read from the cache proves no ref missing.
+const fn the_provider_must_decide(outcome: &RefSelectionOutcome, versions: &version::Set) -> bool {
+    match outcome {
+        RefSelectionOutcome::SnapshotIsMissingRefNeededToDecide(_)
+        | RefSelectionOutcome::SnapshotIsMissingObjectNeededToDecide(_) => true,
+        RefSelectionOutcome::NoMatchingRefExists => versions.restored_from_cache(),
+        RefSelectionOutcome::Selected(_)
+        | RefSelectionOutcome::RequestIsOutsideWhatThisRuleCovers { .. } => false,
+    }
 }
 
 /// Why `outcome` selected no ref, or `None` when it did.
@@ -461,11 +475,7 @@ pub async fn run(
     let mut result = lookup_result(provider, &query, versions, &found);
     let mut exit_code = CliExitCode::Success;
     if let (Some(requested), Some(outcome)) = (query.constraint.as_deref(), &found.selection)
-        && matches!(
-            outcome,
-            RefSelectionOutcome::SnapshotIsMissingRefNeededToDecide(_)
-                | RefSelectionOutcome::SnapshotIsMissingObjectNeededToDecide(_)
-        )
+        && the_provider_must_decide(outcome, versions)
     {
         match provider.resolve_ref_to_sha(&repo_id, requested).await {
             Ok(sha) => {
@@ -946,6 +956,25 @@ mod tests {
             Some(RefSelectionOutcome::SnapshotIsMissingRefNeededToDecide(_))
         ));
         assert!(found.latest.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_cached_listing_leaves_a_missing_ref_to_the_provider()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fetched = repo_without_releases(RefListingCompleteness::EveryRefIsListed);
+        let cached: version::Set = serde_json::from_str(&serde_json::to_string(&fetched)?)?;
+        let found = look(&cached, Some("created-after-caching"), false).ok_or("no lookup")?;
+        let outcome = found.selection.as_ref().ok_or("no selection")?;
+        assert!(matches!(outcome, RefSelectionOutcome::NoMatchingRefExists));
+        assert!(the_provider_must_decide(outcome, &cached));
+        assert!(!the_provider_must_decide(outcome, &fetched));
+        assert!(look(&fetched, Some("created-after-caching"), false).is_none());
+
+        let releases: version::Set = serde_json::from_str(&serde_json::to_string(&sbom_action())?)?;
+        let found = look(&releases, Some("v0.24.9"), false).ok_or("no lookup")?;
+        let outcome = found.selection.as_ref().ok_or("no selection")?;
+        assert!(the_provider_must_decide(outcome, &releases));
         Ok(())
     }
 }
