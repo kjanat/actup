@@ -319,7 +319,7 @@ fn print_human(query: &ActionQuery, result: &LookupResult) {
         let note = row
             .note
             .map_or_default(|note| format!("  {}", sanitize_line(note)));
-        match row.sha {
+        match row.sha.map(sanitize_line) {
             Some(sha) if i == last => {
                 println!(
                     "  {label:<label_width$}  {}  {}{note}",

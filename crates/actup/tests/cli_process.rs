@@ -235,6 +235,43 @@ async fn latest_prints_exact_versions_and_unmatched_constraints() -> TestResult 
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn latest_neutralizes_terminal_controls_in_a_provider_sha() -> TestResult {
+    let server = remote().await;
+    let forged_sha = "\u{1b}]0;forged\u{7}\u{1b}[2J";
+    for (url, body) in [
+        (
+            "/repos/o/forged-sha/tags",
+            serde_json::json!([{ "name": "v1.0.0", "commit": { "sha": forged_sha } }]),
+        ),
+        (
+            "/repos/o/forged-sha",
+            serde_json::json!({ "full_name": "o/forged-sha", "default_branch": "main" }),
+        ),
+        (
+            "/repos/o/forged-sha/branches/main",
+            serde_json::json!({ "name": "main", "commit": { "sha": HEAD } }),
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(url))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+    }
+    let repo = Repo::new(&server, &[])?;
+
+    for query in ["o/forged-sha", "o/forged-sha@v1"] {
+        let output = repo.run(&["--color", "always", query]).await?;
+        let text = stdout(&output)?;
+        assert!(text.contains("forged"), "{query}: {text:?}");
+        assert!(!text.contains("\u{1b}]"), "{query}: {text:?}");
+        assert!(!text.contains("\u{1b}[2J"), "{query}: {text:?}");
+        assert!(!text.contains('\u{7}'), "{query}: {text:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn latest_resolves_a_branch_of_a_repo_without_releases() -> TestResult {
     let server = remote().await;
     let repo = Repo::new(&server, &[])?;
