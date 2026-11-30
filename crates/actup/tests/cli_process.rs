@@ -213,6 +213,10 @@ async fn latest_prints_exact_versions_and_unmatched_constraints() -> TestResult 
             "provider": "github",
             "owner": "o",
             "repo": "tagged",
+            "latest": "v2",
+            "latest_sha": NEW,
+            "constraint": "v2",
+            "exact_version": "v2.3.0",
             "requested_ref": "v2",
             "selected_ref": {
                 "matched_full_ref_name": "refs/tags/v2",
@@ -221,6 +225,23 @@ async fn latest_prints_exact_versions_and_unmatched_constraints() -> TestResult 
                 "highest_release_tag_on_commit": "v2.3.0",
             },
             "latest_release_in_same_major": { "release_tag": "v2.3.0", "commit_sha": NEW },
+        })
+    );
+
+    let output = repo.run(&["o/tagged", "--format", "json"]).await?;
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "host": HOST,
+            "provider": "github",
+            "owner": "o",
+            "repo": "tagged",
+            "latest": "v2",
+            "latest_sha": NEW,
+            "exact_version": "v2.3.0",
+            "latest_release_overall": { "release_tag": "v2.3.0", "commit_sha": NEW },
         })
     );
 

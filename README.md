@@ -129,7 +129,10 @@ The second column names the matched ref, `commit` for a full SHA, or
 resolved the ref. Rows marked `lower priority` list other refs that git also
 matches with the same name, which lose to the first row. `--format json` reports
 `selected_ref`, `lower_priority_matching_refs`, `latest_release_in_same_minor`,
-`latest_release_in_same_major` and `latest_release_overall`.
+`latest_release_in_same_major` and `latest_release_overall`. It also keeps
+`latest`, `latest_sha`, `constraint` and `exact_version`. `latest` is the major
+tag of the requested major, or of the newest release without a ref, and
+`exact_version` is the full release tag on that major tag's commit.
 
 ### Output Formats
 

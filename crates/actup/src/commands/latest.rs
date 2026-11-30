@@ -41,6 +41,14 @@ pub struct LookupResult {
     provider: String,
     owner: String,
     repo: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    latest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    latest_sha: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    constraint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exact_version: Option<String>,
     /// The ref written after `@`.
     #[serde(skip_serializing_if = "Option::is_none")]
     requested_ref: Option<String>,
@@ -118,6 +126,47 @@ struct Lookup<'a> {
     selection: Option<RefSelectionOutcome>,
     latest_minor: Option<&'a version::Info>,
     latest: Option<&'a version::Info>,
+}
+
+/// The release the `latest`, `latest_sha` and `exact_version` fields report, with `exact_version`.
+///
+/// A semver `constraint` takes the major tag of its major, else the newest
+/// release in that major. Without a constraint, the major tag of the newest
+/// release's major wins over that release. `exact_version` names the full
+/// release tag on a major tag's commit.
+fn release_for_the_stable_json_fields<'a>(
+    versions: &'a version::Set,
+    constraint: Option<&str>,
+) -> Option<(&'a version::Info, Option<String>)> {
+    let full_tag_on_the_major_tag = |major_tag: &'a Arc<version::Info>| {
+        let exact_version = versions
+            .full_tag_on(major_tag.sha())
+            .map(|t| t.version().to_string());
+        (major_tag.as_ref(), exact_version)
+    };
+    let Some(constraint) = constraint else {
+        let latest = versions.latest()?;
+        return Some(
+            latest
+                .version()
+                .major()
+                .and_then(|major| versions.major_tags().get(&major))
+                .map_or_else(|| (latest.as_ref(), None), full_tag_on_the_major_tag),
+        );
+    };
+    let version::Version::Semver { major, .. } = version::Version::parse(constraint) else {
+        return None;
+    };
+    versions
+        .major_tags()
+        .get(&major)
+        .map(full_tag_on_the_major_tag)
+        .or_else(|| {
+            versions
+                .latest_per_major()
+                .get(&major)
+                .map(|release| (release.as_ref(), None))
+        })
 }
 
 /// The series a semver `constraint` names: its `major.minor`, then its major.
@@ -362,11 +411,20 @@ fn lookup_result(
         .as_ref()
         .and_then(RefSelectionOutcome::selected);
     let semver = series_of(query.constraint.as_deref()).1 != Series::All;
+    let stable = release_for_the_stable_json_fields(versions, query.constraint.as_deref());
     LookupResult {
         host: provider.host().to_string(),
         provider: provider.kind().to_string(),
         owner: query.owner.clone(),
         repo: query.repo.clone(),
+        latest: stable
+            .as_ref()
+            .map(|(release, _)| release.version().to_string()),
+        latest_sha: stable
+            .as_ref()
+            .map(|(release, _)| release.sha().to_string()),
+        constraint: query.constraint.clone(),
+        exact_version: stable.and_then(|(_, exact_version)| exact_version),
         requested_ref: query.constraint.clone(),
         selected_ref: selected.map(|s| SelectedRefOutput {
             matched_full_ref_name: s.matched_full_ref_name().map(ToString::to_string),
@@ -976,5 +1034,35 @@ mod tests {
         let outcome = found.selection.as_ref().ok_or("no selection")?;
         assert!(the_provider_must_decide(outcome, &releases));
         Ok(())
+    }
+
+    #[test]
+    fn the_stable_json_fields_name_the_major_tag_and_the_release_on_its_commit() {
+        let set = sbom_action();
+        let without_major_tags =
+            version::Set::from_tags([("v2.1.0".to_string(), "c210".to_string())]);
+        for (versions, constraint, expected) in [
+            (&set, None, Some(("v0", "c240", Some("v0.24.0")))),
+            (&set, Some("v0.23"), Some(("v0", "c240", Some("v0.24.0")))),
+            (&set, Some("main"), None),
+            (&set, Some("v99"), None),
+            (
+                &without_major_tags,
+                Some("v2"),
+                Some(("v2.1.0", "c210", None)),
+            ),
+            (&without_major_tags, None, Some(("v2.1.0", "c210", None))),
+        ] {
+            let found = release_for_the_stable_json_fields(versions, constraint);
+            assert_eq!(
+                found.as_ref().map(|(release, exact_version)| (
+                    release.version().as_str(),
+                    release.sha(),
+                    exact_version.as_deref()
+                )),
+                expected,
+                "{constraint:?}"
+            );
+        }
     }
 }
