@@ -18,6 +18,7 @@ use crate::{
     clock::{self, Clock},
     compat::BoxFuture,
     provider::{self, ActionYml, Provider, Sha40},
+    ref_resolution::RefConsumerKind,
     version,
 };
 
@@ -217,6 +218,79 @@ impl<P: Provider> CachingProvider<P> {
     }
 }
 
+impl<P: Provider> CachingProvider<P> {
+    /// Resolve `ref_name` once per repository, ref and consumer kind.
+    fn resolve_once_per_ref(
+        &self,
+        repo: &ActionRepoId,
+        consumer_kind: Option<RefConsumerKind>,
+        ref_name: &str,
+    ) -> BoxFuture<'_, Result<Sha40>> {
+        let repo = repo_cache_key(repo);
+        let ref_name = ref_name.to_string();
+
+        Box::pin(async move {
+            let cached_ref = consumer_kind
+                .map_or_else(|| ref_name.clone(), |kind| format!("{ref_name} {kind:?}"));
+            let cache_key = (repo.clone(), cached_ref);
+            let ask_the_inner_provider = || {
+                consumer_kind.map_or_else(
+                    || self.inner.resolve_ref_to_sha(&repo, &ref_name),
+                    |kind| {
+                        self.inner
+                            .resolve_ref_to_the_commit_the_host_runs(&repo, kind, &ref_name)
+                    },
+                )
+            };
+
+            let hit = self
+                .retention
+                .fresh(self.sha_cache.read().await.get(&cache_key));
+            if let Some(cached) = hit {
+                return cached;
+            }
+
+            match claim_flight(&self.sha_flights, cache_key.clone()) {
+                Err(sem) => {
+                    let _ = sem.acquire().await;
+                    let hit = self
+                        .retention
+                        .fresh(self.sha_cache.read().await.get(&cache_key));
+                    if let Some(cached) = hit {
+                        return cached;
+                    }
+                    let result = ask_the_inner_provider().await;
+                    if settled(&result) {
+                        self.sha_cache
+                            .write()
+                            .await
+                            .insert(cache_key.clone(), self.retention.stamp(result.clone()));
+                    }
+                    result
+                }
+                Ok(_guard) => {
+                    // Double-check: a prior leader may have cached this between
+                    // our miss above and claiming the flight (see get_versions).
+                    let hit = self
+                        .retention
+                        .fresh(self.sha_cache.read().await.get(&cache_key));
+                    if let Some(cached) = hit {
+                        return cached;
+                    }
+                    let result = ask_the_inner_provider().await;
+                    if settled(&result) {
+                        self.sha_cache
+                            .write()
+                            .await
+                            .insert(cache_key.clone(), self.retention.stamp(result.clone()));
+                    }
+                    result
+                }
+            }
+        })
+    }
+}
+
 impl<P> CachingProvider<P> {
     /// Clear all cached data.
     pub fn clear_cache(&self) -> impl Future<Output = ()> + '_ {
@@ -299,6 +373,10 @@ impl<P: Provider> Provider for CachingProvider<P> {
         self.inner.cache_namespace()
     }
 
+    fn ref_name_resolution_rule(&self) -> &dyn crate::ref_resolution::RefNameResolutionRule {
+        self.inner.ref_name_resolution_rule()
+    }
+
     fn get_versions(&self, repo: &ActionRepoId) -> BoxFuture<'_, Result<version::Set>> {
         let repo = repo_cache_key(repo);
 
@@ -366,57 +444,16 @@ impl<P: Provider> Provider for CachingProvider<P> {
         repo: &ActionRepoId,
         ref_name: &str,
     ) -> BoxFuture<'_, Result<Sha40>> {
-        let repo = repo_cache_key(repo);
-        let ref_name = ref_name.to_string();
+        self.resolve_once_per_ref(repo, None, ref_name)
+    }
 
-        Box::pin(async move {
-            let cache_key = (repo.clone(), ref_name.clone());
-
-            let hit = self
-                .retention
-                .fresh(self.sha_cache.read().await.get(&cache_key));
-            if let Some(cached) = hit {
-                return cached;
-            }
-
-            match claim_flight(&self.sha_flights, cache_key.clone()) {
-                Err(sem) => {
-                    let _ = sem.acquire().await;
-                    let hit = self
-                        .retention
-                        .fresh(self.sha_cache.read().await.get(&cache_key));
-                    if let Some(cached) = hit {
-                        return cached;
-                    }
-                    let result = self.inner.resolve_ref_to_sha(&repo, &ref_name).await;
-                    if settled(&result) {
-                        self.sha_cache
-                            .write()
-                            .await
-                            .insert(cache_key.clone(), self.retention.stamp(result.clone()));
-                    }
-                    result
-                }
-                Ok(_guard) => {
-                    // Double-check: a prior leader may have cached this between
-                    // our miss above and claiming the flight (see get_versions).
-                    let hit = self
-                        .retention
-                        .fresh(self.sha_cache.read().await.get(&cache_key));
-                    if let Some(cached) = hit {
-                        return cached;
-                    }
-                    let result = self.inner.resolve_ref_to_sha(&repo, &ref_name).await;
-                    if settled(&result) {
-                        self.sha_cache
-                            .write()
-                            .await
-                            .insert(cache_key.clone(), self.retention.stamp(result.clone()));
-                    }
-                    result
-                }
-            }
-        })
+    fn resolve_ref_to_the_commit_the_host_runs(
+        &self,
+        repo: &ActionRepoId,
+        consumer_kind: RefConsumerKind,
+        ref_name: &str,
+    ) -> BoxFuture<'_, Result<Sha40>> {
+        self.resolve_once_per_ref(repo, Some(consumer_kind), ref_name)
     }
 
     fn refresh_ref_to_sha(
@@ -728,6 +765,28 @@ mod tests {
         cached.resolve_ref_to_sha(&repo, "v4").await?;
 
         assert_eq!(cached.inner.calls(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_host_order_lookup_caches_per_consumer_kind() -> TestResult {
+        use crate::ref_resolution::RefConsumerKind::{JobLevelReusableWorkflow, StepLevelAction};
+
+        let cached = CachingProvider::new(CountingProvider::new());
+        let repo = make_repo("actions", "checkout");
+
+        for _ in 0..2 {
+            cached
+                .resolve_ref_to_the_commit_the_host_runs(&repo, StepLevelAction, "v4")
+                .await?;
+        }
+        assert_eq!(cached.inner.calls(), 1);
+        cached
+            .resolve_ref_to_the_commit_the_host_runs(&repo, JobLevelReusableWorkflow, "v4")
+            .await?;
+        assert_eq!(cached.inner.calls(), 2);
+        cached.resolve_ref_to_sha(&repo, "v4").await?;
+        assert_eq!(cached.inner.calls(), 3);
         Ok(())
     }
 

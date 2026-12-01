@@ -775,7 +775,7 @@ fn retry_after(headers: &HeaderMap, now: std::time::SystemTime) -> Option<Durati
 /// Strips an optional `http(s)://` scheme and port, then exact-matches the
 /// host. Covers IPv4 (`127.0.0.0/8`), IPv6 (`::1`), the `localhost` name, and
 /// the reserved `.localhost` TLD (RFC 6761).
-fn is_loopback_host(api_host: &str) -> bool {
+pub fn is_loopback_host(api_host: &str) -> bool {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     let after_scheme = api_host

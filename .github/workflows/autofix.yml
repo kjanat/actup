@@ -1,25 +1,35 @@
 name: autofix.ci
 run-name: ${{ format('autofix {0}', github.ref_name) }}
-# without space, github thinks the comma is the value
-# pretty-yaml-ignore
-on: { pull_request: , push: { branches: [master] } }
+on:
+  pull_request:
+  push:
+    branches: [master]
 permissions: { contents: read }
 jobs:
   autofix:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - parallel:
-          - run: rustup toolchain install
-          - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
-          - uses: tombi-toml/setup-tombi@7417bd6e820cf0d4f89d77b48d13ba5d060435bf # v1.11.3
-          - name: Install kprint
-            run: npm install --global @kprint/kprint@0.65.0
+      - run: rustup update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - parallel:
-          - name: Clippy fix
-            run: cargo clippy --fix --allow-dirty --allow-staged --workspace --all-features
-          - name: Format with kprint
-            run: kprint fmt --allow-no-files --diff --excludes .github --fail-on-change
-            continue-on-error: ${{ github.event.pull_request.stack == null }}
+      - if: &commitishReadable "${{ github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork }}"
+        uses: $/.github/actions/commitish-access
+        with: { token: "${{ secrets.COMMITISH_READ_TOKEN }}" }
+      - name: Clippy fix
+        if: *commitishReadable
+        run: cargo clippy --fix --allow-dirty --allow-staged --workspace --all-features
+        continue-on-error: true
+      - name: Format with kprint
+        uses: kjanat/actions@fmt
+        continue-on-error: ${{ github.event.pull_request.stack == null }}
       - uses: autofix-ci/action@c5b2d67aa2274e7b5a18224e8171550871fc7e4a # v1.3.4
+        # check for better way: https://raw.githubusercontent.com/rust-lang/cargo/refs/heads/master/doc/book/src/appendix/git-authentication.md
+      - name: Remove the commitish sources and build output before rust-cache saves
+        if: always()
+        shell: bash
+        run: |
+          cargo_home="${CARGO_HOME:-${HOME}/.cargo}"
+          rm -rf "${cargo_home}"/git/db/commitish-* "${cargo_home}"/git/checkouts/commitish-*
+          if [[ -d target ]]; then
+            find target -depth -name '*commitish*' -exec rm -rf {} +
+          fi

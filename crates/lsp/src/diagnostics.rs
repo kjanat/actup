@@ -1810,6 +1810,9 @@ jobs:
                 "v1".to_string(),
                 head.to_string(),
             )]));
+            versions.set_ref_listing_completeness(
+                actup_core::ref_resolution::RefListingCompleteness::EveryRefIsListed,
+            );
         }
         versions
     }
@@ -3146,7 +3149,9 @@ jobs:
 
     fn complete_provider() -> test_utils::MockProvider {
         let mut versions = test_utils::simple_version_set("v4.2.0", DUMMY_SHA);
-        versions.set_listing(version::Listing::Complete);
+        versions.set_ref_listing_completeness(
+            actup_core::ref_resolution::RefListingCompleteness::EveryRefIsListed,
+        );
         test_utils::MockProvider::new("github.com").with_versions("actions", "checkout", versions)
     }
 
@@ -3208,7 +3213,9 @@ jobs:
             HashMap::new(),
             Some(latest),
         );
-        versions.set_listing(version::Listing::Complete);
+        versions.set_ref_listing_completeness(
+            actup_core::ref_resolution::RefListingCompleteness::EveryRefIsListed,
+        );
         let provider = test_utils::MockProvider::new("github.com")
             .with_versions("actions", "checkout", versions);
         let diags = diagnostics_at(provider, "/test/index.ts", text).await?;

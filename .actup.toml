@@ -1,7 +1,5 @@
 #:schema schemas/actup-config.schema.json
 
-default_host = "github.com"
-
 [policy]
 bump       = "latest"
 pin        = "preserve"
@@ -10,8 +8,7 @@ branch     = "ignore"
 prerelease = false
 
 [scan]
-ignore      = []
-extra_paths = []
+ignore = []
 
 [cache]
 ttl     = 86400

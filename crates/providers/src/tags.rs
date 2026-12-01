@@ -307,7 +307,10 @@ mod tests {
         assert_eq!(result.other_tag_sha("latest"), Some("bbb"));
         assert_eq!(result.other_tag_sha("main"), Some("ccc"));
         assert_eq!(result.other_tag_sha("v1.0.0"), None);
-        assert_eq!(result.listing(), version::Listing::Partial);
+        assert_eq!(
+            result.ref_listing_completeness(),
+            &actup_core::ref_resolution::RefListingCompleteness::UnlistedRefsAreUnknown
+        );
         Ok(())
     }
 

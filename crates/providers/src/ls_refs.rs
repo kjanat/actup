@@ -1,15 +1,12 @@
-//! Remote ref listing over the git wire protocol.
+//! Remote ref listing over the git smart-HTTP protocol.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use actup_core::{Error, Result, error, version};
-use bstr::{BString, ByteSlice};
-use gix_features::progress::Discard;
-use gix_protocol::{LsRefsCommand, handshake::Ref, ls_refs::RefPrefixes};
-use gix_transport::{
-    Protocol, Service,
-    client::{Credentials, blocking_io::connect},
+use actup_core::{Error, Result, ref_resolution::RefListingCompleteness, version};
+use git_remote_refs::{
+    Discovery, Method, RefList, Remote, Request, Response, parse_discovery, parse_ls_refs,
 };
+use reqwest::{Client, header::CONTENT_TYPE};
 use tracing::debug;
 
 use crate::{TagLike, process_tags};
@@ -45,12 +42,15 @@ impl TagLike for RemoteTag {
     }
 }
 
-/// Every tag, branch and the default branch of a remote repository.
+/// Every ref of a remote repository except those under the skipped prefixes.
 #[derive(Debug, Clone, Default)]
 pub struct RemoteRefs {
     tags: Vec<RemoteTag>,
     branches: HashMap<String, String>,
+    tag_objects: HashMap<String, String>,
+    other_refs: HashMap<String, String>,
     default_branch: Option<version::BranchInfo>,
+    skipped_prefixes: Vec<String>,
 }
 
 impl RemoteRefs {
@@ -76,7 +76,7 @@ impl RemoteRefs {
             .or_else(|| self.branches.get(ref_name).map(String::as_str))
     }
 
-    /// Convert into a [`version::Set`] with branches and default branch attached.
+    /// Convert into a [`version::Set`] that lists every ref this listing holds.
     #[must_use]
     pub fn into_version_set(self) -> version::Set {
         let mut set = process_tags(self.tags);
@@ -84,31 +84,140 @@ impl RemoteRefs {
             set.set_default_branch(branch);
         }
         set.set_branches(self.branches);
-        set.set_listing(version::Listing::Complete);
+        set.set_tag_objects(self.tag_objects);
+        set.set_other_refs(self.other_refs);
+        set.set_ref_listing_completeness(if self.skipped_prefixes.is_empty() {
+            RefListingCompleteness::EveryRefIsListed
+        } else {
+            RefListingCompleteness::EveryRefIsListedExceptRefsStartingWith(self.skipped_prefixes)
+        });
         set
     }
 }
 
-/// List all tags and branches of a remote repository.
-///
-/// `token` authenticates as an HTTP basic-auth password, which is how GitHub,
-/// GitLab and Gitea all accept tokens over the git smart-HTTP transport.
-///
-/// # Errors
-///
-/// Returns [`Error::Auth`] when the remote rejects the credentials,
-/// [`Error::NotFound`] when the repository does not exist, and
-/// [`Error::Network`] for any other transport failure.
-pub async fn list_refs(url: String, token: Option<String>, repo: RepoLabel) -> Result<RemoteRefs> {
-    debug!(url = %url, "listing refs over git protocol");
+/// An HTTP client that lists the refs of remote repositories over git smart HTTP.
+#[derive(Debug, Clone)]
+pub struct GitSmartHttpRefListingClient {
+    http_client: Client,
+}
 
-    tokio::task::spawn_blocking(move || list_refs_blocking(&url, token.as_deref(), &repo))
-        .await
-        .map_err(|e| Error::Internal {
-            context: "ls-refs".into(),
-            message: "ref listing task failed".into(),
+impl GitSmartHttpRefListingClient {
+    /// Create a client, bypassing any configured proxy when the remotes are on the loopback interface.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Network`] when the HTTP client cannot be built.
+    pub fn new(remotes_are_on_the_loopback_interface: bool) -> Result<Self> {
+        let mut builder = Client::builder()
+            .user_agent(agent_name())
+            .timeout(Duration::from_secs(30));
+        if remotes_are_on_the_loopback_interface {
+            builder = builder.no_proxy();
+        }
+        let http_client = builder.build().map_err(|e| Error::Network {
+            operation: "create git smart-HTTP client".into(),
+            message: String::new(),
             source: Some(Arc::new(e)),
-        })?
+        })?;
+        Ok(Self { http_client })
+    }
+
+    /// List every ref of the repository at `url`, keeping none whose full name starts with one of `skipped_prefixes`.
+    ///
+    /// `token` authenticates as an HTTP basic-auth password, which is how GitHub,
+    /// GitLab and Gitea all accept tokens over the git smart-HTTP transport.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Auth`] when the remote rejects the credentials,
+    /// [`Error::NotFound`] when the repository does not exist, and
+    /// [`Error::Network`] for any other transport or protocol failure.
+    pub async fn list_every_ref_except_skipped_prefixes(
+        &self,
+        url: &str,
+        token: Option<&str>,
+        repo: &RepoLabel,
+        skipped_prefixes: &[&str],
+    ) -> Result<RemoteRefs> {
+        debug!(url = %url, "listing refs over git smart HTTP");
+
+        let remote = Remote::new(url).map_err(|e| listing_error(e, repo))?;
+        let discovery = self.send(remote.discovery_request(), token, repo).await?;
+        let listing =
+            match parse_discovery(&discovery.as_response()).map_err(|e| listing_error(e, repo))? {
+                Discovery::V0(listing) => listing,
+                Discovery::V2(capabilities) => {
+                    let request = remote
+                        .ls_refs_request(&capabilities, &[])
+                        .map_err(|e| listing_error(e, repo))?;
+                    let answer = self.send(request, token, repo).await?;
+                    parse_ls_refs(&capabilities, &answer.as_response(), &[])
+                        .map_err(|e| listing_error(e, repo))?
+                }
+            };
+
+        Ok(collect(listing, skipped_prefixes))
+    }
+
+    async fn send(
+        &self,
+        request: Request,
+        token: Option<&str>,
+        repo: &RepoLabel,
+    ) -> Result<ReceivedHttpResponse> {
+        let method = match request.method {
+            Method::Get => reqwest::Method::GET,
+            Method::Post => reqwest::Method::POST,
+        };
+        let mut builder = self
+            .http_client
+            .request(method, &request.url)
+            .body(request.body);
+        for (name, value) in request.headers {
+            builder = builder.header(name, value);
+        }
+        if let Some(token) = token {
+            builder = builder.basic_auth("x-access-token", Some(token));
+        }
+
+        async {
+            let response = builder.send().await?;
+            let status = response.status().as_u16();
+            let content_type = response
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let body = response.bytes().await?;
+            Ok(ReceivedHttpResponse {
+                status,
+                content_type,
+                body: body.into(),
+            })
+        }
+        .await
+        .map_err(|e: reqwest::Error| Error::Network {
+            operation: format!("ls-refs {}/{}", repo.owner, repo.repo),
+            message: String::new(),
+            source: Some(Arc::new(e)),
+        })
+    }
+}
+
+struct ReceivedHttpResponse {
+    status: u16,
+    content_type: Option<String>,
+    body: Vec<u8>,
+}
+
+impl ReceivedHttpResponse {
+    fn as_response(&self) -> Response<'_> {
+        Response {
+            status: self.status,
+            content_type: self.content_type.as_deref(),
+            body: &self.body,
+        }
+    }
 }
 
 /// Repository identity used to build structured errors.
@@ -131,119 +240,66 @@ impl RepoLabel {
     }
 }
 
-fn list_refs_blocking(url: &str, token: Option<&str>, repo: &RepoLabel) -> Result<RemoteRefs> {
-    let mut transport = connect::connect(
-        url,
-        connect::Options {
-            version: Protocol::V2,
-            ..Default::default()
-        },
-    )
-    .map_err(|e| transport_error(e, repo))?;
-
-    if let Some(token) = token {
-        transport
-            .set_credentials(Credentials::UsernamePassword {
-                username: "x-access-token".into(),
-                password: token.into(),
-                oauth_refresh_token: None,
-            })
-            .map_err(|e| transport_error(e, repo))?;
-    }
-
-    let capabilities = transport
-        .handshake(Service::UploadPack, &[])
-        .map_err(|e| transport_error(e, repo))?
-        .capabilities;
-
-    let mut prefixes = RefPrefixes::new();
-    prefixes.extend([TAGS, HEADS, "HEAD"].into_iter().map(BString::from));
-
-    let refs = LsRefsCommand::new(
-        Some(prefixes),
-        &capabilities,
-        ("agent", Some(gix_protocol::agent(agent_name()))),
-    )
-    .invoke_blocking(&mut transport, &mut Discard, false)
-    .map_err(|e| transport_error(e, repo))?;
-
-    Ok(collect(refs))
-}
-
 fn agent_name() -> String {
     format!("actup/{}", env!("CARGO_PKG_VERSION"))
 }
 
-fn collect(refs: Vec<Ref>) -> RemoteRefs {
-    let mut out = RemoteRefs::default();
-    let mut head_target: Option<String> = None;
-    let mut head_sha: Option<String> = None;
+fn collect(listing: RefList, skipped_prefixes: &[&str]) -> RemoteRefs {
+    let mut out = RemoteRefs {
+        skipped_prefixes: skipped_prefixes.iter().map(ToString::to_string).collect(),
+        ..RemoteRefs::default()
+    };
 
-    for r in refs {
-        match r {
-            // An annotated tag's ref points at the tag object; `object` is the commit it wraps.
-            Ref::Peeled {
-                full_ref_name,
-                object,
-                ..
-            }
-            | Ref::Direct {
-                full_ref_name,
-                object,
-            } => {
-                let name = full_ref_name.to_str_lossy();
-                if let Some(tag) = name.strip_prefix(TAGS) {
-                    out.tags.push(RemoteTag::new(tag, object.to_string()));
-                } else if let Some(branch) = name.strip_prefix(HEADS) {
-                    out.branches.insert(branch.to_string(), object.to_string());
+    for (name, advertised) in listing.refs {
+        if name == "HEAD" {
+            match advertised.symref_target {
+                Some(target) => {
+                    let branch = target.strip_prefix(HEADS).unwrap_or(&target).to_string();
+                    out.default_branch =
+                        Some(version::BranchInfo::new(branch, advertised.oid.to_hex()));
+                }
+                None => {
+                    out.other_refs.insert(name, advertised.oid.to_hex());
                 }
             }
-            Ref::Symbolic {
-                full_ref_name,
-                target,
-                object,
-                ..
-            } => {
-                if full_ref_name == "HEAD" {
-                    head_target = Some(target.to_str_lossy().into_owned());
-                    head_sha = Some(object.to_string());
-                }
-            }
-            Ref::Unborn {
-                full_ref_name,
-                target,
-            } => {
-                if full_ref_name == "HEAD" {
-                    head_target = Some(target.to_str_lossy().into_owned());
-                }
-            }
+            continue;
         }
-    }
-
-    if let (Some(target), Some(sha)) = (head_target, head_sha) {
-        let name = target.strip_prefix(HEADS).unwrap_or(&target).to_string();
-        out.default_branch = Some(version::BranchInfo::new(name, sha));
+        if skipped_prefixes.iter().any(|p| name.starts_with(p)) {
+            continue;
+        }
+        let commit = match advertised.peeled {
+            Some(peeled) => {
+                out.tag_objects
+                    .insert(name.clone(), advertised.oid.to_hex());
+                peeled.to_hex()
+            }
+            None => advertised.oid.to_hex(),
+        };
+        if let Some(tag) = name.strip_prefix(TAGS) {
+            out.tags.push(RemoteTag::new(tag, commit));
+        } else if let Some(branch) = name.strip_prefix(HEADS) {
+            out.branches.insert(branch.to_string(), commit);
+        } else {
+            out.other_refs.insert(name, commit);
+        }
     }
 
     out
 }
 
-fn transport_error<E>(source: E, repo: &RepoLabel) -> Error
-where
-    E: std::error::Error + Send + Sync + 'static,
-{
-    match classify(&source) {
-        Class::Auth => Error::Auth {
-            provider: repo.host.clone().unwrap_or_else(|| "git".into()),
-            reason: format!("{}/{}", repo.owner, repo.repo),
-            source: Some(Arc::new(source)),
-        },
-        Class::NotFound => Error::NotFound {
+fn listing_error(source: git_remote_refs::Error, repo: &RepoLabel) -> Error {
+    match source {
+        git_remote_refs::Error::NotFound => Error::NotFound {
             owner: repo.owner.clone(),
             repo: repo.repo.clone(),
             host: repo.host.clone(),
         },
-        Class::Network => Error::Network {
+        git_remote_refs::Error::AuthRequired(_) => Error::Auth {
+            provider: repo.host.clone().unwrap_or_else(|| "git".into()),
+            reason: format!("{}/{}", repo.owner, repo.repo),
+            source: Some(Arc::new(source)),
+        },
+        _ => Error::Network {
             operation: format!("ls-refs {}/{}", repo.owner, repo.repo),
             message: String::new(),
             source: Some(Arc::new(source)),
@@ -251,115 +307,152 @@ where
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum Class {
-    Auth,
-    NotFound,
-    Network,
-}
-
-fn classify(source: &(dyn std::error::Error + 'static)) -> Class {
-    let mut current = Some(source);
-    while let Some(err) = current {
-        if let Some(io) = err.downcast_ref::<std::io::Error>()
-            && io.kind() == std::io::ErrorKind::PermissionDenied
-        {
-            return Class::Auth;
-        }
-        current = err.source();
-    }
-
-    classify_text(&error::chain(source))
-}
-
-fn classify_text(text: &str) -> Class {
-    if text.contains("status 404") {
-        Class::NotFound
-    } else if text.contains("status 401") || text.contains("status 403") {
-        Class::Auth
-    } else {
-        Class::Network
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use gix_hash::ObjectId;
+    use std::collections::BTreeMap;
+
+    use actup_core::error;
+    use git_remote_refs::{ObjectFormat, ObjectId, Ref};
 
     use super::*;
 
     type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 
-    fn oid(byte: u8) -> ObjectId {
-        ObjectId::from_bytes_or_panic(&[byte; 20])
+    fn oid(byte: u8) -> std::result::Result<ObjectId, &'static str> {
+        ObjectId::from_raw(ObjectFormat::Sha1, &[byte; 20]).ok_or("not a SHA-1 object ID")
+    }
+
+    fn direct(object: ObjectId) -> Ref {
+        Ref {
+            oid: object,
+            peeled: None,
+            symref_target: None,
+        }
+    }
+
+    fn annotated_tag(tag_object: ObjectId, commit: ObjectId) -> Ref {
+        Ref {
+            oid: tag_object,
+            peeled: Some(commit),
+            symref_target: None,
+        }
+    }
+
+    fn symref(target: &str, object: ObjectId) -> Ref {
+        Ref {
+            oid: object,
+            peeled: None,
+            symref_target: Some(target.into()),
+        }
+    }
+
+    fn listing<const N: usize>(refs: [(&str, Ref); N]) -> RefList {
+        RefList {
+            format: ObjectFormat::Sha1,
+            refs: refs
+                .into_iter()
+                .map(|(name, advertised)| (name.to_string(), advertised))
+                .collect(),
+            unborn: BTreeMap::new(),
+            prefixes: None,
+        }
     }
 
     #[test]
-    fn peeled_tag_yields_the_commit_not_the_tag_object() {
-        let refs = vec![Ref::Peeled {
-            full_ref_name: "refs/tags/v6.0.3".into(),
-            tag: oid(0xaa),
-            object: oid(0xbb),
-        }];
+    fn peeled_tag_yields_the_commit_not_the_tag_object() -> TestResult {
+        let refs = listing([("refs/tags/v6.0.3", annotated_tag(oid(0xaa)?, oid(0xbb)?))]);
 
-        let collected = collect(refs);
+        let collected = collect(refs, &[]);
 
         assert_eq!(collected.tags().len(), 1);
         assert_eq!(collected.tags()[0].name(), "v6.0.3");
-        assert_eq!(collected.tags()[0].sha(), oid(0xbb).to_string());
+        assert_eq!(collected.tags()[0].sha(), oid(0xbb)?.to_hex());
+        assert_eq!(
+            collected.tag_objects.get("refs/tags/v6.0.3"),
+            Some(&oid(0xaa)?.to_hex())
+        );
+        Ok(())
     }
 
     #[test]
     fn head_symref_becomes_the_default_branch() -> TestResult {
-        let refs = vec![
-            Ref::Symbolic {
-                full_ref_name: "HEAD".into(),
-                target: "refs/heads/main".into(),
-                tag: None,
-                object: oid(0x11),
-            },
-            Ref::Direct {
-                full_ref_name: "refs/heads/main".into(),
-                object: oid(0x11),
-            },
-        ];
+        let refs = listing([
+            ("HEAD", symref("refs/heads/main", oid(0x11)?)),
+            ("refs/heads/main", direct(oid(0x11)?)),
+        ]);
 
-        let collected = collect(refs);
+        let collected = collect(refs, &[]);
         let branch = collected
             .default_branch()
             .ok_or("`collected.default_branch()` is None")?;
 
         assert_eq!(branch.name(), "main");
-        assert_eq!(branch.sha(), oid(0x11).to_string());
+        assert_eq!(branch.sha(), oid(0x11)?.to_hex());
         assert_eq!(
             collected
                 .resolve("main")
                 .ok_or("`collected.resolve(..)` is None")?,
-            oid(0x11).to_string()
+            oid(0x11)?.to_hex()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_unborn_head_leaves_the_default_branch_unset() {
+        let mut refs = listing([]);
+        refs.unborn.insert("HEAD".into(), "refs/heads/main".into());
+
+        assert!(collect(refs, &[]).default_branch().is_none());
+    }
+
+    #[test]
+    fn a_head_without_a_symref_target_stays_listed_at_its_object() -> TestResult {
+        use actup_core::ref_resolution::{FullRefName, RefPresenceInSnapshot, RefTargetObjects};
+
+        let refs = listing([("HEAD", direct(oid(0x11)?))]);
+
+        let collected = collect(refs, &[]);
+
+        assert!(collected.default_branch().is_none());
+        assert_eq!(collected.other_refs.get("HEAD"), Some(&oid(0x11)?.to_hex()));
+        let snapshot = collected.into_version_set().ref_snapshot();
+        assert_eq!(
+            snapshot.presence_of(&FullRefName::new("HEAD").ok_or("HEAD is a full ref name")?),
+            RefPresenceInSnapshot::Present(&RefTargetObjects::commit(oid(0x11)?.to_hex()))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_symref_other_than_head_is_listed_at_its_object() -> TestResult {
+        let refs = listing([(
+            "refs/remotes/origin/HEAD",
+            symref("refs/remotes/origin/main", oid(0x44)?),
+        )]);
+
+        let collected = collect(refs, &[]);
+
+        assert_eq!(
+            collected.other_refs.get("refs/remotes/origin/HEAD"),
+            Some(&oid(0x44)?.to_hex())
         );
         Ok(())
     }
 
     #[test]
     fn resolve_prefers_a_tag_over_a_branch_of_the_same_name() -> TestResult {
-        let refs = vec![
-            Ref::Direct {
-                full_ref_name: "refs/tags/v2".into(),
-                object: oid(0x22),
-            },
-            Ref::Direct {
-                full_ref_name: "refs/heads/v2".into(),
-                object: oid(0x33),
-            },
-        ];
+        let refs = listing([
+            ("refs/tags/v2", direct(oid(0x22)?)),
+            ("refs/heads/v2", direct(oid(0x33)?)),
+        ]);
 
-        let collected = collect(refs);
+        let collected = collect(refs, &[]);
 
         assert_eq!(
             collected
                 .resolve("v2")
                 .ok_or("`collected.resolve(..)` is None")?,
-            oid(0x22).to_string()
+            oid(0x22)?.to_hex()
         );
         Ok(())
     }
@@ -371,28 +464,14 @@ mod tests {
 
     #[test]
     fn version_set_carries_every_tag_and_the_default_branch() -> TestResult {
-        let refs = vec![
-            Ref::Direct {
-                full_ref_name: "refs/tags/v2".into(),
-                object: oid(0x01),
-            },
-            Ref::Direct {
-                full_ref_name: "refs/tags/v2.83.2".into(),
-                object: oid(0x01),
-            },
-            Ref::Direct {
-                full_ref_name: "refs/tags/cargo-hack".into(),
-                object: oid(0x02),
-            },
-            Ref::Symbolic {
-                full_ref_name: "HEAD".into(),
-                target: "refs/heads/main".into(),
-                tag: None,
-                object: oid(0x03),
-            },
-        ];
+        let refs = listing([
+            ("refs/tags/v2", direct(oid(0x01)?)),
+            ("refs/tags/v2.83.2", direct(oid(0x01)?)),
+            ("refs/tags/cargo-hack", direct(oid(0x02)?)),
+            ("HEAD", symref("refs/heads/main", oid(0x03)?)),
+        ]);
 
-        let set = collect(refs).into_version_set();
+        let set = collect(refs, &[]).into_version_set();
 
         assert!(set.has_exact_tag("v2"));
         assert_eq!(set.major_tags().len(), 1);
@@ -411,25 +490,49 @@ mod tests {
         );
         assert_eq!(
             set.other_tag_sha("cargo-hack"),
-            Some(oid(0x02).to_string().as_str())
+            Some(oid(0x02)?.to_hex().as_str())
         );
-        assert_eq!(set.listing(), version::Listing::Complete);
+        assert_eq!(
+            set.ref_listing_completeness(),
+            &RefListingCompleteness::EveryRefIsListed
+        );
         Ok(())
     }
 
-    #[derive(Debug)]
-    struct Handshake(std::io::Error);
+    #[test]
+    fn a_listing_keeps_tag_objects_and_other_refs_and_drops_skipped_refs() -> TestResult {
+        use actup_core::ref_resolution::{FullRefName, RefPresenceInSnapshot, RefTargetObjects};
 
-    impl std::fmt::Display for Handshake {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("handshake failed")
-        }
-    }
+        let refs = listing([
+            ("refs/tags/v1.0.0", annotated_tag(oid(0xaa)?, oid(0xbb)?)),
+            ("refs/remotes/origin/main", direct(oid(0xcc)?)),
+            ("refs/pull/1/head", direct(oid(0xdd)?)),
+        ]);
 
-    impl std::error::Error for Handshake {
-        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-            Some(&self.0)
-        }
+        let set = collect(refs, &["refs/pull/"]).into_version_set();
+        let snapshot = set.ref_snapshot();
+        let full = |name: &str| FullRefName::new(name).ok_or("not a full ref name");
+
+        assert_eq!(
+            snapshot.presence_of(&FullRefName::tag("v1.0.0")),
+            RefPresenceInSnapshot::Present(&RefTargetObjects::annotated_tag(
+                oid(0xaa)?.to_hex(),
+                oid(0xbb)?.to_hex()
+            ))
+        );
+        assert_eq!(
+            snapshot.presence_of(&full("refs/remotes/origin/main")?),
+            RefPresenceInSnapshot::Present(&RefTargetObjects::commit(oid(0xcc)?.to_hex()))
+        );
+        assert_eq!(
+            snapshot.presence_of(&full("refs/pull/1/head")?),
+            RefPresenceInSnapshot::Unknown
+        );
+        assert_eq!(
+            snapshot.presence_of(&full("refs/v1.0.0")?),
+            RefPresenceInSnapshot::Absent
+        );
+        Ok(())
     }
 
     fn label() -> RepoLabel {
@@ -437,35 +540,38 @@ mod tests {
     }
 
     #[test]
-    fn transport_error_keeps_the_gix_error_as_source() {
-        let err = transport_error(Handshake(std::io::Error::other("reset by peer")), &label());
+    fn listing_errors_keep_the_protocol_error_as_source() {
+        let err = listing_error(git_remote_refs::Error::Http(500), &label());
         assert!(matches!(err, Error::Network { .. }), "{err:?}");
-        assert_eq!(err.to_string(), "network error during ls-refs o/r");
         assert_eq!(
             error::chain(&err),
-            "network error during ls-refs o/r: handshake failed: reset by peer"
+            "network error during ls-refs o/r: Git server returned HTTP 500"
         );
 
-        let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
-        let err = transport_error(Handshake(denied), &label());
+        let err = listing_error(git_remote_refs::Error::AuthRequired(401), &label());
         assert!(matches!(err, Error::Auth { .. }), "{err:?}");
         assert_eq!(
             error::chain(&err),
-            "authentication failed for ghe.corp.com: o/r: handshake failed: denied"
+            "authentication failed for ghe.corp.com: o/r: repository requires authentication or does not exist (HTTP 401)"
         );
 
-        let missing = std::io::Error::other("Received HTTP status 404");
-        let err = transport_error(Handshake(missing), &label());
-        assert!(matches!(err, Error::NotFound { .. }), "{err:?}");
+        let err = listing_error(git_remote_refs::Error::NotFound, &label());
+        assert!(
+            matches!(&err, Error::NotFound { owner, repo, host: Some(host) }
+                if owner == "o" && repo == "r" && host == "ghe.corp.com"),
+            "{err:?}"
+        );
     }
 
     #[test]
-    fn http_status_classification() {
-        assert_eq!(
-            classify_text("Received HTTP status 404 Not Found"),
-            Class::NotFound
+    fn an_auth_error_without_a_host_names_git() {
+        let err = listing_error(
+            git_remote_refs::Error::AuthRequired(403),
+            &RepoLabel::new("o", "r", None),
         );
-        assert_eq!(classify_text("Received HTTP status 401"), Class::Auth);
-        assert_eq!(classify_text("connection refused"), Class::Network);
+        assert!(
+            matches!(&err, Error::Auth { provider, .. } if provider == "git"),
+            "{err:?}"
+        );
     }
 }

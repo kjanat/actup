@@ -1,7 +1,7 @@
 # actup-wasm (npm package)
 
 TypeScript wrapper around `crates/wasm` WASM output. Provides typed API for
-browser, Node.js 18+, Bun, and Deno.
+browser, Node.js 22+, Bun, and Deno.
 
 **Separate ecosystem**: bun-based, ES modules, own `tsconfig.json`. Not part of
 the Cargo workspace.

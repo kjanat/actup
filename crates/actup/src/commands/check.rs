@@ -1094,6 +1094,9 @@ mod tests {
             None,
         );
         versions.set_branches(HashMap::from([("v1".to_string(), head.to_string())]));
+        versions.set_ref_listing_completeness(
+            actup_core::ref_resolution::RefListingCompleteness::EveryRefIsListed,
+        );
         versions
     }
 

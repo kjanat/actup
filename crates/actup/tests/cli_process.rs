@@ -22,15 +22,18 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 async fn remote() -> MockServer {
     let server = MockServer::start().await;
     for (repo, latest) in [
-        ("old", "v1.1.0"),
-        ("new", "v1.1.0"),
-        ("major", "v2.0.0"),
-        ("tagged", "v2.3.0"),
+        ("old", Some("v1.1.0")),
+        ("new", Some("v1.1.0")),
+        ("major", Some("v2.0.0")),
+        ("tagged", Some("v2.3.0")),
+        ("untagged", None),
     ] {
-        let mut tags = vec![
-            serde_json::json!({ "name": latest, "commit": { "sha": NEW } }),
-            serde_json::json!({ "name": "v1.0.0", "commit": { "sha": OLD } }),
-        ];
+        let mut tags = latest.map_or_else(Vec::new, |latest| {
+            vec![
+                serde_json::json!({ "name": latest, "commit": { "sha": NEW } }),
+                serde_json::json!({ "name": "v1.0.0", "commit": { "sha": OLD } }),
+            ]
+        });
         if repo == "tagged" {
             tags.push(serde_json::json!({ "name": "v2", "commit": { "sha": NEW } }));
         }
@@ -56,6 +59,15 @@ async fn remote() -> MockServer {
             .mount(&server)
             .await;
     }
+    Mock::given(method("GET"))
+        .and(path("/repos/o/tagged/git/ref/tags/flaky"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "0")
+                .set_body_json(serde_json::json!({ "message": "rate limited" })),
+        )
+        .mount(&server)
+        .await;
     Mock::given(method("GET"))
         .and(path("/repos/o/limited/tags"))
         .respond_with(
@@ -147,11 +159,91 @@ async fn latest_prints_exact_versions_and_unmatched_constraints() -> TestResult 
     let server = remote().await;
     let repo = Repo::new(&server, &[])?;
 
-    for query in ["o/tagged", "o/tagged@v2"] {
+    for (query, expected) in [
+        (
+            "o/tagged",
+            format!("o/tagged\n  latest  refs/tags/v2.3.0  {NEW}\n"),
+        ),
+        (
+            "o/tagged@v2",
+            format!(
+                "o/tagged@v2\n  v2      refs/tags/v2      {NEW}  v2.3.0\n  v2.x.x  refs/tags/v2.3.0  {NEW}\n"
+            ),
+        ),
+        (
+            "o/tagged@v2.3",
+            format!(
+                "o/tagged@v2.3\n  v2.3    the provider found no matching ref\n  v2.3.x  refs/tags/v2.3.0  {NEW}\n  v2.x.x  refs/tags/v2.3.0  {NEW}\n"
+            ),
+        ),
+        (
+            "o/tagged@main",
+            format!(
+                "o/tagged@main\n  main    provider lookup   {HEAD}\n  latest  refs/tags/v2.3.0  {NEW}\n"
+            ),
+        ),
+        (
+            "o/tagged@2222222222222222222222222222222222222222",
+            format!(
+                "o/tagged@{NEW}\n  {NEW}  commit            {NEW}  v2.3.0\n  latest                                    refs/tags/v2.3.0  {NEW}\n"
+            ),
+        ),
+    ] {
         let output = repo.run(&[query]).await?;
         assert_eq!(output.status.code(), Some(0), "{output:?}");
-        assert_eq!(stdout(&output)?.trim(), "o/tagged  v2 (v2.3.0)");
+        assert_eq!(stdout(&output)?, expected);
     }
+
+    let output = repo.run(&["o/tagged@flaky"]).await?;
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    assert_eq!(
+        stdout(&output)?,
+        format!(
+            "o/tagged@flaky\n  flaky   rate limited by github, retry after 0ns\n  latest  refs/tags/v2.3.0  {NEW}\n"
+        )
+    );
+
+    let output = repo.run(&["o/tagged@v2", "--format", "json"]).await?;
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "host": HOST,
+            "provider": "github",
+            "owner": "o",
+            "repo": "tagged",
+            "latest": "v2",
+            "latest_sha": NEW,
+            "constraint": "v2",
+            "exact_version": "v2.3.0",
+            "requested_ref": "v2",
+            "selected_ref": {
+                "matched_full_ref_name": "refs/tags/v2",
+                "object_sha_the_ref_points_to": NEW,
+                "commit_sha_after_peeling_tags": NEW,
+                "highest_release_tag_on_commit": "v2.3.0",
+            },
+            "latest_release_in_same_major": { "release_tag": "v2.3.0", "commit_sha": NEW },
+        })
+    );
+
+    let output = repo.run(&["o/tagged", "--format", "json"]).await?;
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "host": HOST,
+            "provider": "github",
+            "owner": "o",
+            "repo": "tagged",
+            "latest": "v2",
+            "latest_sha": NEW,
+            "exact_version": "v2.3.0",
+            "latest_release_overall": { "release_tag": "v2.3.0", "commit_sha": NEW },
+        })
+    );
 
     let output = repo.run(&["o/tagged@v99"]).await?;
     assert_eq!(output.status.code(), Some(2), "{output:?}");
@@ -160,6 +252,126 @@ async fn latest_prints_exact_versions_and_unmatched_constraints() -> TestResult 
         stderr.contains("No versions found for o/tagged matching v99"),
         "{stderr}"
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn latest_neutralizes_terminal_controls_in_a_provider_sha() -> TestResult {
+    let server = remote().await;
+    let forged_sha = "\u{1b}]0;forged\u{7}\u{1b}[2J";
+    for (url, body) in [
+        (
+            "/repos/o/forged-sha/tags",
+            serde_json::json!([{ "name": "v1.0.0", "commit": { "sha": forged_sha } }]),
+        ),
+        (
+            "/repos/o/forged-sha",
+            serde_json::json!({ "full_name": "o/forged-sha", "default_branch": "main" }),
+        ),
+        (
+            "/repos/o/forged-sha/branches/main",
+            serde_json::json!({ "name": "main", "commit": { "sha": HEAD } }),
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(url))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+    }
+    let repo = Repo::new(&server, &[])?;
+
+    for query in ["o/forged-sha", "o/forged-sha@v1"] {
+        let output = repo.run(&["--color", "always", query]).await?;
+        let text = stdout(&output)?;
+        assert!(text.contains("forged"), "{query}: {text:?}");
+        assert!(!text.contains("\u{1b}]"), "{query}: {text:?}");
+        assert!(!text.contains("\u{1b}[2J"), "{query}: {text:?}");
+        assert!(!text.contains('\u{7}'), "{query}: {text:?}");
+    }
+    Ok(())
+}
+
+fn mark_the_cached_listing_complete(cache_entry: &Path) -> TestResult {
+    fn mark(value: &mut serde_json::Value) -> bool {
+        let mut marked = value
+            .get_mut("ref_listing_completeness")
+            .map(|completeness| *completeness = "every_ref_is_listed".into())
+            .is_some();
+        let children: Vec<&mut serde_json::Value> = match value {
+            serde_json::Value::Object(map) => map.values_mut().collect(),
+            serde_json::Value::Array(items) => items.iter_mut().collect(),
+            _ => Vec::new(),
+        };
+        for child in children {
+            marked |= mark(child);
+        }
+        marked
+    }
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(cache_entry)?)?;
+    if !mark(&mut value) {
+        return Err("the cache entry holds no ref listing".into());
+    }
+    fs::write(cache_entry, serde_json::to_vec(&value)?)?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn latest_asks_the_provider_for_a_ref_a_cached_listing_lacks() -> TestResult {
+    let server = remote().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/o/untagged/branches/created-after-caching"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({ "name": "created-after-caching", "commit": { "sha": NEW } }),
+        ))
+        .mount(&server)
+        .await;
+    let repo = Repo::with_config(&server, &[], "")?;
+    let cache_dir = repo.path().join("lookup-cache");
+    let config = fs::read_to_string(&repo.config)?;
+    fs::write(
+        &repo.config,
+        format!("{config}\n[cache]\npath = '{}'\n", cache_dir.display()),
+    )?;
+
+    let output = repo.run(&["o/untagged@main"]).await?;
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    mark_the_cached_listing_complete(&cache_dir.join(actup_core::cache::entry_file_name(
+        &format!("github::{HOST}/o/untagged"),
+    )))?;
+
+    let output = repo.run(&["o/untagged@created-after-caching"]).await?;
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        stdout(&output)?,
+        format!(
+            "o/untagged@created-after-caching\n  created-after-caching  provider lookup  {NEW}\n"
+        )
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn latest_resolves_a_branch_of_a_repo_without_releases() -> TestResult {
+    let server = remote().await;
+    let repo = Repo::new(&server, &[])?;
+
+    let output = repo.run(&["o/untagged@main"]).await?;
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        stdout(&output)?,
+        format!("o/untagged@main\n  main  provider lookup  {HEAD}\n")
+    );
+
+    for query in ["o/untagged@nope", "o/untagged"] {
+        let output = repo.run(&[query]).await?;
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(
+            stderr.contains("No versions found for o/untagged"),
+            "{stderr}"
+        );
+    }
     Ok(())
 }
 

@@ -34,65 +34,52 @@ actup-provider-github = { path = "crates/provider-github", version = "0.1.0" }
 actup-provider-gitlab = { path = "crates/provider-gitlab", version = "0.1.0" }
 actup-providers       = { path = "crates/providers", version = "0.1.0" }
 
-anstream             = "1"     # colour-aware streams
-async-trait          = "0.1"   # async trait impls
-base64               = "0.23"  # encoding
-bstr                 = "1"     # byte strings (git refs)
-cc                   = "1.2"
-clap_complete        = "4.5"   # completions
-dashmap              = "6"     # concurrency
-dirs                 = "7"     # paths
-futures              = "0.3"   # async
-glob                 = "0.3"   # patterns
-indicatif            = "0.18"  # progress
-itertools            = "0.15"  # iterator utilities
-js-sys               = "0.3"   # wasm js interop
-json_comments        = "0.2"   # jsonc
-owo-colors           = "4"     # colors
-saphyr-parser        = "0.4"   # yaml
-schemars             = "1"     # schema
-serde_json           = "1"     # json
-serde-wasm-bindgen   = "0.6"   # wasm serde bridge
-strsim               = "0.11"  # did-you-mean hints, closest-tag suggestions
-tempfile             = "3"     # testing
-thiserror            = "2"     # error derive
-toml                 = "1"     # config
-tower                = "0.5"   # service
-tower-lsp-server     = "0.23"  # lsp
-tracing              = "0.1"   # logging
+anstream             = "1"      # colour-aware streams
+async-trait          = "0.1"    # async trait impls
+base64               = "0.23"   # encoding
+cc                   = "1.12"
+clap_complete        = "4.6"    # completions
+dashmap              = "6"      # concurrency
+dirs                 = "7"      # paths
+futures              = "0.3"    # async
+git-remote-refs      = "0.1.1"  # git smart-HTTP ref listing
+glob                 = "0.3"    # patterns
+indicatif            = "0.18"   # progress
+itertools            = "0.15"   # iterator utilities
+js-sys               = "0.3"    # wasm js interop
+json_comments        = "0.2"    # jsonc
+owo-colors           = "4"      # colors
+saphyr-parser        = "0.4"    # yaml
+schemars             = "1"      # schema
+serde_json           = "1"      # json
+serde-wasm-bindgen   = "0.6"    # wasm serde bridge
+strsim               = "0.11"   # did-you-mean hints, closest-tag suggestions
+tempfile             = "3"      # testing
+thiserror            = "2"      # error derive
+toml                 = "1"      # config
+tower                = "0.5"    # service
+tower-lsp-server     = "0.23"   # lsp
+tracing              = "0.1"    # logging
 tree-sitter          = "0.27"
 tree-sitter-language = "0.1"
-tsify                = "0.5"   # rust→ts type emission for wasm-bindgen
-wasm-bindgen         = "0.2"   # wasm bindings
-wasm-bindgen-futures = "0.4"   # async wasm-bindgen exports
-wiremock             = "0.6"   # mocking
-zed_extension_api    = "0.7"   # zed extension
+tsify                = "0.5"    # rust→ts type emission for wasm-bindgen
+wasm-bindgen         = "0.2"    # wasm bindings
+wasm-bindgen-futures = "0.4"    # async wasm-bindgen exports
+wiremock             = "0.6"    # mocking
+zed_extension_api    = "0.7"    # zed extension
 
 [workspace.dependencies.clap]  # CLI
-version  = "4.5"
+version  = "4.6"
 features = ["derive", "env", "wrap_help"]
+
+[workspace.dependencies.commitish]  # GitHub Actions ref resolution
+git     = "https://github.com/kjanat/commitish"
+rev     = "fbc1d53d53c3d98efdb39314531002b082bae318"
+version = "0.1.0"
 
 [workspace.dependencies.figment]  # Configuration
 version  = "0.10"
 features = ["env", "json"]
-
-[workspace.dependencies.gix-features]  # git progress traits
-version  = "0.50"
-features = ["progress"]
-
-[workspace.dependencies.gix-hash]
-version  = "0.29"
-features = ["sha1"]
-
-[workspace.dependencies.gix-protocol]  # git wire protocol (ls-refs)
-version          = "0.69"
-default-features = false
-features         = ["blocking-client", "sha1"]
-
-[workspace.dependencies.gix-transport]  # git transport (https)
-version          = "0.63"
-default-features = false
-features         = ["blocking-client", "http-client-reqwest-rust-tls"]
 
 [workspace.dependencies.pulldown-cmark]  # markdown (testing)
 version          = "0.13"

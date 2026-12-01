@@ -34,21 +34,37 @@ jobs:
 
   clippy:
     name: Clippy
+    if: &commitishReadable "${{ github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork }}"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - &commitishAccess
+        uses: $/.github/actions/commitish-access
+        with: { token: "${{ secrets.COMMITISH_READ_TOKEN }}" }
       - run: cargo clippy --workspace --all-targets --all-features -- -Dwarnings
+      - &forgetCommitishBeforeTheCacheSaves
+        name: Remove the commitish sources and build output before rust-cache saves
+        if: always()
+        shell: bash
+        run: |
+          cargo_home="${CARGO_HOME:-${HOME}/.cargo}"
+          rm -rf "${cargo_home}"/git/db/commitish-* "${cargo_home}"/git/checkouts/commitish-*
+          if [[ -d target ]]; then
+            find target -depth -name '*commitish*' -exec rm -rf {} +
+          fi
 
   test:
     name: Test
+    if: *commitishReadable
     runs-on: ubuntu-latest
     env: { CODECOV_TOKEN: "${{ secrets.CODECOV_TOKEN }}" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - *commitishAccess
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with: &nextest { tool: nextest }
       - run: cargo nextest run --workspace --all-features --profile ci
@@ -62,9 +78,11 @@ jobs:
           report_type: test_results
           fail_ci_if_error: false
           token: ${{ env.CODECOV_TOKEN }}
+      - *forgetCommitishBeforeTheCacheSaves
 
   test-platforms:
     name: Test (${{ matrix.os }})
+    if: *commitishReadable
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -75,6 +93,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - *commitishAccess
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with: *nextest
       - run: cargo nextest run --workspace --all-features --profile ci
@@ -89,15 +108,19 @@ jobs:
           fail_ci_if_error: false
           flags: ${{ matrix.os }}
           token: ${{ env.CODECOV_TOKEN }}
+      - *forgetCommitishBeforeTheCacheSaves
 
   doc:
     name: Documentation
+    if: *commitishReadable
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - *commitishAccess
       - run: cargo doc --workspace --all-features --no-deps
+      - *forgetCommitishBeforeTheCacheSaves
 
   machete:
     name: Unused Dependencies
@@ -110,16 +133,19 @@ jobs:
 
   deny:
     name: Cargo Deny
+    if: *commitishReadable
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install
+      - *commitishAccess
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with: { tool: cargo-deny@0.20.2 }
       - run: cargo deny check
 
   msrv:
     name: MSRV
+    if: *commitishReadable
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -133,17 +159,21 @@ jobs:
       - run: rustup toolchain install "${MSRV}" --profile minimal
         env: { MSRV: "${{ steps.msrv.outputs.version }}" }
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - *commitishAccess
       - run: cargo "+${MSRV}" check --workspace --all-targets --all-features
         env: { MSRV: "${{ steps.msrv.outputs.version }}" }
+      - *forgetCommitishBeforeTheCacheSaves
 
   coverage:
     name: Coverage
+    if: *commitishReadable
     runs-on: ubuntu-latest
     env: { CODECOV_TOKEN: "${{ secrets.CODECOV_TOKEN }}" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - *commitishAccess
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with: { tool: cargo-llvm-cov }
       - run: cargo llvm-cov --workspace --all-features --lcov --output-path lcov.info
@@ -154,9 +184,11 @@ jobs:
           files: lcov.info
           fail_ci_if_error: true
           token: ${{ env.CODECOV_TOKEN }}
+      - *forgetCommitishBeforeTheCacheSaves
 
   check-extensions:
     name: Extensions
+    if: *commitishReadable
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -168,6 +200,7 @@ jobs:
             name: Install wasm-pack
             uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
             with: { tool: wasm-pack@0.15.0 }
+      - *commitishAccess
       - name: Zed — clippy
         working-directory: extensions/zed
         run: cargo clippy --target wasm32-wasip2 -- -Dwarnings
@@ -186,9 +219,11 @@ jobs:
       - name: VSCode — test
         working-directory: *extVscode
         run: bun run test
+      - *forgetCommitishBeforeTheCacheSaves
 
   wasm:
     name: WASM
+    if: *commitishReadable
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -197,6 +232,7 @@ jobs:
           - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
           - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
           - *wasmPack
+      - *commitishAccess
       - name: Clippy (wasm32)
         run: cargo clippy -p actup-wasm --target wasm32-unknown-unknown -- -Dwarnings
       - name: Install npm deps
@@ -214,6 +250,7 @@ jobs:
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
       - name: Crate node tests
         run: just wasm-node-test
+      - *forgetCommitishBeforeTheCacheSaves
 
   action:
     name: Action and example scripts
@@ -230,6 +267,7 @@ jobs:
 
   self-check:
     name: Self-check pins
+    if: *commitishReadable
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -237,8 +275,10 @@ jobs:
       - parallel:
           - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
           - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
+      - *commitishAccess
       - run: just self-check-pins
         env: { GITHUB_TOKEN: "${{ github.token }}" }
+      - *forgetCommitishBeforeTheCacheSaves
 
   # Final status check for branch protection
   ci-success:
@@ -263,17 +303,17 @@ jobs:
           ACTION: ${{ needs.action.result }}
           SELF_CHECK: ${{ needs.self-check.result }}
         run: if [[ "${FMT}" != "success" ]] ||
-          [[ "${CLIPPY}" != "success" ]] ||
-          [[ "${TEST}" != "success" ]] ||
-          [[ "${TEST_PLATFORMS}" != "success" ]] ||
-          [[ "${DOC}" != "success" ]] ||
+          [[ "${CLIPPY}" != "success" && "${CLIPPY}" != "skipped" ]] ||
+          [[ "${TEST}" != "success" && "${TEST}" != "skipped" ]] ||
+          [[ "${TEST_PLATFORMS}" != "success" && "${TEST_PLATFORMS}" != "skipped" ]] ||
+          [[ "${DOC}" != "success" && "${DOC}" != "skipped" ]] ||
           [[ "${MACHETE}" != "success" ]] ||
-          [[ "${DENY}" != "success" ]] ||
-          [[ "${MSRV}" != "success" ]] ||
-          [[ "${COVERAGE}" != "success" ]] ||
-          [[ "${CHECK_EXTENSIONS}" != "success" ]] ||
-          [[ "${WASM}" != "success" ]] ||
+          [[ "${DENY}" != "success" && "${DENY}" != "skipped" ]] ||
+          [[ "${MSRV}" != "success" && "${MSRV}" != "skipped" ]] ||
+          [[ "${COVERAGE}" != "success" && "${COVERAGE}" != "skipped" ]] ||
+          [[ "${CHECK_EXTENSIONS}" != "success" && "${CHECK_EXTENSIONS}" != "skipped" ]] ||
+          [[ "${WASM}" != "success" && "${WASM}" != "skipped" ]] ||
           [[ "${ACTION}" != "success" ]] ||
-          [[ "${SELF_CHECK}" != "success" ]];
+          [[ "${SELF_CHECK}" != "success" && "${SELF_CHECK}" != "skipped" ]];
           then { echo "One or more jobs failed"; exit 1; };
           fi; echo "All jobs passed"

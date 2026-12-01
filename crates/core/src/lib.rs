@@ -27,6 +27,7 @@ pub mod parser;
 pub mod patch;
 pub mod policy;
 pub mod provider;
+pub mod ref_resolution;
 pub mod resolution;
 pub mod rewrite;
 pub mod suggest;

@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use crate::{
     ActionRepoId, CachingProvider, Config, Error, Registration, Result, Retention,
     compat::{BoxFuture, MaybeSend, MaybeSync},
-    effective_host, resolve_default_host, validate_no_duplicate_presets, version,
+    effective_host,
+    ref_resolution::{PlainGitTagsBeforeBranchesRule, RefConsumerKind, RefNameResolutionRule},
+    resolve_default_host, validate_no_duplicate_presets, version,
 };
 
 /// Identifies the type of provider
@@ -636,6 +638,11 @@ pub trait Provider: MaybeSend + MaybeSync {
     /// Get available versions for an action repository
     fn get_versions(&self, repo: &ActionRepoId) -> BoxFuture<'_, Result<version::Set>>;
 
+    /// How this provider's host turns a requested ref into the ref it runs.
+    fn ref_name_resolution_rule(&self) -> &dyn RefNameResolutionRule {
+        &PlainGitTagsBeforeBranchesRule
+    }
+
     /// Resolve a ref (tag/branch) to a full commit SHA
     fn resolve_ref_to_sha(
         &self,
@@ -647,6 +654,18 @@ pub trait Provider: MaybeSend + MaybeSync {
     fn refresh_ref_to_sha(
         &self,
         repo: &ActionRepoId,
+        ref_name: &str,
+    ) -> BoxFuture<'_, Result<Sha40>> {
+        self.resolve_ref_to_sha(repo, ref_name)
+    }
+
+    /// Resolve `ref_name` to the commit this host runs for a `uses:` of `consumer_kind`.
+    ///
+    /// The lookup order follows [`Provider::ref_name_resolution_rule`].
+    fn resolve_ref_to_the_commit_the_host_runs(
+        &self,
+        repo: &ActionRepoId,
+        _consumer_kind: RefConsumerKind,
         ref_name: &str,
     ) -> BoxFuture<'_, Result<Sha40>> {
         self.resolve_ref_to_sha(repo, ref_name)
@@ -721,6 +740,10 @@ where
         (**self).get_versions(repo)
     }
 
+    fn ref_name_resolution_rule(&self) -> &dyn RefNameResolutionRule {
+        (**self).ref_name_resolution_rule()
+    }
+
     fn resolve_ref_to_sha(
         &self,
         repo: &ActionRepoId,
@@ -735,6 +758,15 @@ where
         ref_name: &str,
     ) -> BoxFuture<'_, Result<Sha40>> {
         (**self).refresh_ref_to_sha(repo, ref_name)
+    }
+
+    fn resolve_ref_to_the_commit_the_host_runs(
+        &self,
+        repo: &ActionRepoId,
+        consumer_kind: RefConsumerKind,
+        ref_name: &str,
+    ) -> BoxFuture<'_, Result<Sha40>> {
+        (**self).resolve_ref_to_the_commit_the_host_runs(repo, consumer_kind, ref_name)
     }
 
     fn compare_commits(
@@ -1013,12 +1045,30 @@ impl Provider for Deferred {
         self.call(|provider| provider.get_versions(repo))
     }
 
+    fn ref_name_resolution_rule(&self) -> &dyn RefNameResolutionRule {
+        self.provider().map_or(
+            &PlainGitTagsBeforeBranchesRule,
+            <dyn Provider>::ref_name_resolution_rule,
+        )
+    }
+
     fn resolve_ref_to_sha(
         &self,
         repo: &ActionRepoId,
         ref_name: &str,
     ) -> BoxFuture<'_, Result<Sha40>> {
         self.call(|provider| provider.resolve_ref_to_sha(repo, ref_name))
+    }
+
+    fn resolve_ref_to_the_commit_the_host_runs(
+        &self,
+        repo: &ActionRepoId,
+        consumer_kind: RefConsumerKind,
+        ref_name: &str,
+    ) -> BoxFuture<'_, Result<Sha40>> {
+        self.call(|provider| {
+            provider.resolve_ref_to_the_commit_the_host_runs(repo, consumer_kind, ref_name)
+        })
     }
 
     fn refresh_ref_to_sha(
@@ -1099,6 +1149,21 @@ mod tests {
         }
     }
 
+    /// A rule under which no request matches any ref.
+    struct NothingMatches;
+
+    impl RefNameResolutionRule for NothingMatches {
+        fn select_ref_from_snapshot(
+            &self,
+            _repository: &ActionRepoId,
+            _consumer_kind: crate::ref_resolution::RefConsumerKind,
+            _requested_ref: &str,
+            _snapshot: &crate::ref_resolution::RepositoryRefSnapshot,
+        ) -> crate::ref_resolution::RefSelectionOutcome {
+            crate::ref_resolution::RefSelectionOutcome::NoMatchingRefExists
+        }
+    }
+
     impl Provider for MockProvider {
         fn kind(&self) -> Kind {
             self.kind
@@ -1106,6 +1171,14 @@ mod tests {
 
         fn supports_batch_fetch(&self) -> bool {
             self.batch
+        }
+
+        fn ref_name_resolution_rule(&self) -> &dyn RefNameResolutionRule {
+            if self.batch {
+                &NothingMatches
+            } else {
+                &PlainGitTagsBeforeBranchesRule
+            }
         }
 
         fn cache_namespace(&self) -> &str {
@@ -1635,6 +1708,10 @@ mod tests {
         assert!(matches!(error, Err(Error::Auth { .. })), "{error:?}");
         let error = codeberg.refresh_ref_to_sha(&repo, "v1").await;
         assert!(matches!(error, Err(Error::Auth { .. })), "{error:?}");
+        let error = codeberg
+            .resolve_ref_to_the_commit_the_host_runs(&repo, RefConsumerKind::StepLevelAction, "v1")
+            .await;
+        assert!(matches!(error, Err(Error::Auth { .. })), "{error:?}");
         assert!(matches!(
             codeberg.search_actions("lint").await,
             Err(Error::Auth { .. })
@@ -1644,6 +1721,20 @@ mod tests {
             Err(Error::Auth { .. })
         ));
         assert_eq!(codeberg.cache_namespace(), "gitea");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_boxed_provider_forwards_the_host_order_lookup() -> TestResult {
+        let boxed: Box<dyn Provider> = Box::new(MockProvider::new(Kind::GitHub, "github.com"));
+        let sha = Provider::resolve_ref_to_the_commit_the_host_runs(
+            &boxed,
+            &ActionRepoId::simple("o", "r"),
+            RefConsumerKind::JobLevelReusableWorkflow,
+            "v1",
+        )
+        .await?;
+        assert_eq!(sha.as_str(), "a".repeat(40));
         Ok(())
     }
 
@@ -1667,7 +1758,26 @@ mod tests {
             })
         };
 
+        let selects_v1 = |provider: &dyn Provider| {
+            use crate::ref_resolution::{
+                FullRefName, RefConsumerKind, RefListingCompleteness, RefTargetObjects,
+                RepositoryRefSnapshot, select_ref_from_snapshot,
+            };
+            let snapshot = RepositoryRefSnapshot::new(RefListingCompleteness::EveryRefIsListed)
+                .with_ref(FullRefName::tag("v1"), RefTargetObjects::commit("a"));
+            select_ref_from_snapshot(
+                provider.ref_name_resolution_rule(),
+                &repo,
+                RefConsumerKind::StepLevelAction,
+                "v1",
+                &snapshot,
+            )
+            .selected()
+            .is_some()
+        };
+
         let built = found("gitlab.com")?;
+        assert!(!selects_v1(built));
         assert!(built.supports_batch_fetch());
         assert_eq!(built.cache_namespace(), "batched");
         assert_eq!(built.get_default_branch(&repo).await?, "main");
@@ -1675,6 +1785,7 @@ mod tests {
         built.get_action_yml(&repo, "v1").await?;
 
         let failed = found("codeberg.org")?;
+        assert!(selects_v1(failed));
         assert!(!failed.supports_batch_fetch());
         assert_eq!(failed.cache_namespace(), "gitea");
         let branch = failed.get_default_branch(&repo).await;

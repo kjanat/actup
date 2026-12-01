@@ -14,17 +14,11 @@ name = "actup_providers"
 path = "src/lib.rs"
 
 [dependencies]
-actup-core    = { workspace = true }
-bstr          = { workspace = true }
-gix-features  = { workspace = true }
-gix-protocol  = { workspace = true }
-gix-transport = { workspace = true }
-serde         = { workspace = true }
-tokio         = { workspace = true }
-tracing       = { workspace = true }
-
-[dev-dependencies]
-gix-hash = { workspace = true, features = ["sha1"] }
+actup-core      = { workspace = true }
+git-remote-refs = { workspace = true }
+reqwest         = { workspace = true }
+serde           = { workspace = true }
+tracing         = { workspace = true }
 
 [lints]
 workspace = true

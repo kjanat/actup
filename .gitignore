@@ -268,3 +268,5 @@ bun.lock
 __cmake_systeminformation/
 
 /docker/
+
+.cargo/local.toml

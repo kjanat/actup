@@ -35,6 +35,10 @@ jobs:
         run: rustup toolchain install && rustup target add "${TARGET}"
         env: { TARGET: "${{ matrix.target }}" }
 
+      - &commitishAccess
+        uses: $/.github/actions/commitish-access
+        with: { token: "${{ secrets.COMMITISH_READ_TOKEN }}" }
+
       - name: Install musl tools
         if: contains(matrix.target, 'musl')
         run: sudo apt-get update && sudo apt-get install -y musl-tools
@@ -207,6 +211,7 @@ jobs:
         with: { persist-credentials: false }
 
       - run: rustup toolchain install
+      - *commitishAccess
 
       - name: Check the tag, then package and build every crate in publish order
         id: package
@@ -258,6 +263,7 @@ jobs:
         with: { persist-credentials: false }
 
       - run: rustup toolchain install
+      - *commitishAccess
 
       # Trusted publishing on crates.io requires an existing crate.
       - name: Mint crates.io token
@@ -289,6 +295,7 @@ jobs:
 
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - *commitishAccess
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
       - name: Install wasm-pack
         uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
@@ -342,6 +349,16 @@ jobs:
           path: ${{ runner.temp }}/npm-package/*.tgz
           if-no-files-found: error
           retention-days: 1
+
+      - name: Remove the commitish sources and build output before rust-cache saves
+        if: always()
+        shell: bash
+        run: |
+          cargo_home="${CARGO_HOME:-${HOME}/.cargo}"
+          rm -rf "${cargo_home}"/git/db/commitish-* "${cargo_home}"/git/checkouts/commitish-*
+          if [[ -d target ]]; then
+            find target -depth -name '*commitish*' -exec rm -rf {} +
+          fi
 
   publish-npm:
     name: Publish to npm

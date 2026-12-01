@@ -9,16 +9,23 @@ use actup_core::{
     encode_segment,
     error::Result,
     provider::{self, ActionYml, Provider, RepoSummary, Search, Sha40},
+    ref_resolution::{PlainGitTagsBeforeBranchesRule, RefConsumerKind, RefNameResolutionRule},
     version,
 };
-use actup_providers::{RepoLabel, filename_label, list_refs, parse_action_yml, process_tags};
+use actup_providers::{
+    GitSmartHttpRefListingClient, RepoLabel, filename_label, parse_action_yml, process_tags,
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use tracing::{debug, warn};
 
 use crate::{
-    client::{Conditional, GitHubClient, Tagged},
+    GitHubMeasuredActionsRefResolutionRule,
+    client::{Conditional, GitHubClient, Tagged, is_loopback_host},
     types::{GitHubBranch, GitHubRepo, GitHubTag},
 };
+
+/// GitHub advertises two refs per pull request below this prefix.
+const PULL_REQUEST_REFS: &[&str] = &["refs/pull/"];
 
 const TAGS_ETAG: &str = "github.tags";
 const REPO_ETAG: &str = "github.repo";
@@ -96,6 +103,7 @@ pub enum Revalidation {
 /// GitHub provider for resolving action versions
 pub struct GitHubProvider {
     client: GitHubClient,
+    git_ref_listing_client: GitSmartHttpRefListingClient,
     host: String,
     max_tags: NonZeroU8,
     token: Option<String>,
@@ -118,9 +126,11 @@ impl GitHubProvider {
     /// Returns error if HTTP client cannot be created or token is invalid.
     pub fn with_host(api_base: &str, host: &str, token: Option<&str>) -> Result<Self> {
         let client = GitHubClient::with_api_base(api_base, host, token)?;
+        let git_ref_listing_client = GitSmartHttpRefListingClient::new(is_loopback_host(api_base))?;
         Ok(Self {
             host: host.to_string(),
             client,
+            git_ref_listing_client,
             max_tags: DEFAULT_MAX_TAGS_PER_REPO,
             token: token.map(String::from),
         })
@@ -153,7 +163,7 @@ impl GitHubProvider {
         ))
     }
 
-    /// Fetch every tag and the default branch over the git wire protocol.
+    /// Fetch every ref except pull request refs over git smart HTTP.
     ///
     /// # Errors
     ///
@@ -161,7 +171,15 @@ impl GitHubProvider {
     /// does not exist.
     pub async fn versions_via_git(&self, repo: &ActionRepoId) -> Result<version::Set> {
         let label = RepoLabel::new(repo.owner(), repo.repo(), Some(self.host.clone()));
-        let refs = list_refs(self.clone_url(repo)?, self.token.clone(), label).await?;
+        let refs = self
+            .git_ref_listing_client
+            .list_every_ref_except_skipped_prefixes(
+                &self.clone_url(repo)?,
+                self.token.as_deref(),
+                &label,
+                PULL_REQUEST_REFS,
+            )
+            .await?;
 
         debug!(
             owner = %repo.owner(),
@@ -279,6 +297,25 @@ impl GitHubProvider {
         ))))
     }
 
+    /// The commit `full_ref` names, through one annotated tag object.
+    async fn commit_of_full_ref(&self, owner: &str, repo: &str, full_ref: &str) -> Result<Sha40> {
+        let git_ref = self.client.get_ref(owner, repo, full_ref).await?;
+        let sha = if git_ref.object.object_type == "tag" {
+            self.client
+                .get_tag_object(owner, repo, &git_ref.object.sha)
+                .await?
+                .object
+                .sha
+        } else {
+            git_ref.object.sha
+        };
+        Sha40::new(&sha).ok_or_else(|| actup_core::Error::Internal {
+            context: "resolve_ref_to_sha".to_string(),
+            message: format!("GitHub returned invalid SHA: {sha}"),
+            source: None,
+        })
+    }
+
     #[must_use]
     pub(crate) fn graphql_endpoint(&self) -> String {
         if self.host == crate::GITHUB_HOST {
@@ -307,6 +344,14 @@ impl Provider for GitHubProvider {
 
     fn host(&self) -> &str {
         &self.host
+    }
+
+    fn ref_name_resolution_rule(&self) -> &dyn RefNameResolutionRule {
+        if self.host == crate::GITHUB_HOST {
+            &GitHubMeasuredActionsRefResolutionRule
+        } else {
+            &PlainGitTagsBeforeBranchesRule
+        }
     }
 
     fn get_versions(&self, repo: &ActionRepoId) -> BoxFuture<'_, Result<version::Set>> {
@@ -362,26 +407,30 @@ impl Provider for GitHubProvider {
                 "resolving ref to SHA"
             );
 
-            // Try as a tag first
-            let git_ref = self
-                .client
-                .get_ref(&owner, &repo_name, &format!("tags/{ref_name}"))
-                .await;
+            if version::Version::parse(&ref_name).is_sha() {
+                let sha = self
+                    .client
+                    .get_commit(&owner, &repo_name, &ref_name)
+                    .await?
+                    .sha;
+                return Sha40::new(&sha).ok_or_else(|| actup_core::Error::Internal {
+                    context: "resolve_ref_to_sha".to_string(),
+                    message: format!("GitHub returned invalid SHA: {sha}"),
+                    source: None,
+                });
+            }
 
-            let sha = if let Ok(r) = git_ref {
-                if r.object.object_type == "tag" {
-                    // Annotated tag - need to dereference to get commit SHA
-                    let tag_obj = self
-                        .client
-                        .get_tag_object(&owner, &repo_name, &r.object.sha)
-                        .await?;
-                    tag_obj.object.sha
-                } else {
-                    // Lightweight tag or commit - SHA is already the commit
-                    r.object.sha
-                }
-            } else {
-                match self.client.get_branch(&owner, &repo_name, &ref_name).await {
+            if ref_name.starts_with("refs/") {
+                return self.commit_of_full_ref(&owner, &repo_name, &ref_name).await;
+            }
+
+            let sha = match self
+                .commit_of_full_ref(&owner, &repo_name, &format!("refs/tags/{ref_name}"))
+                .await
+            {
+                Ok(sha) => return Ok(sha),
+                Err(e) if e.is_environment_error() => return Err(e),
+                Err(_) => match self.client.get_branch(&owner, &repo_name, &ref_name).await {
                     Ok(branch) => branch.commit.sha,
                     Err(actup_core::Error::NotFound { .. })
                         if actup_core::version::is_short_sha(&ref_name) =>
@@ -392,7 +441,7 @@ impl Provider for GitHubProvider {
                             .sha
                     }
                     Err(e) => return Err(e),
-                }
+                },
             };
 
             Sha40::new(&sha).ok_or_else(|| actup_core::Error::Internal {
@@ -400,6 +449,33 @@ impl Provider for GitHubProvider {
                 message: format!("GitHub returned invalid SHA: {sha}"),
                 source: None,
             })
+        })
+    }
+
+    fn resolve_ref_to_the_commit_the_host_runs(
+        &self,
+        repo: &ActionRepoId,
+        consumer_kind: RefConsumerKind,
+        ref_name: &str,
+    ) -> BoxFuture<'_, Result<Sha40>> {
+        let tries_refs_slash_ref_first = self.host == crate::GITHUB_HOST
+            && consumer_kind == RefConsumerKind::StepLevelAction
+            && !ref_name.starts_with("refs/")
+            && !version::Version::parse(ref_name).is_sha();
+        if !tries_refs_slash_ref_first {
+            return self.resolve_ref_to_sha(repo, ref_name);
+        }
+        let repo = repo.clone();
+        let ref_name = ref_name.to_string();
+        Box::pin(async move {
+            match self
+                .commit_of_full_ref(repo.owner(), repo.repo(), &format!("refs/{ref_name}"))
+                .await
+            {
+                Ok(sha) => Ok(sha),
+                Err(e) if e.is_environment_error() => Err(e),
+                Err(_) => self.resolve_ref_to_sha(&repo, &ref_name).await,
+            }
         })
     }
 

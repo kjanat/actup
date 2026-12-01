@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 use crate::{
     clock::{self, Clock},
     policy,
+    ref_resolution::{
+        FullRefName, RefListingCompleteness, RefTargetObjects, RepositoryRefSnapshot,
+    },
 };
 
 /// A parsed version from a git ref.
@@ -423,9 +426,21 @@ pub struct Set {
     #[serde(default)]
     other_tags: std::collections::HashMap<String, String>,
 
-    /// Whether the tag and branch maps held every ref of the repository at fetch time.
-    #[serde(skip)]
-    listing: Listing,
+    /// Full ref name -> tag object SHA, for listed refs that point at an annotated tag.
+    #[serde(default)]
+    tag_objects: std::collections::HashMap<String, String>,
+
+    /// Full ref name -> commit SHA, for listed refs outside `refs/tags/` and `refs/heads/`.
+    #[serde(default)]
+    other_refs: std::collections::HashMap<String, String>,
+
+    /// Which refs of the repository the listing omitted at fetch time.
+    #[serde(default)]
+    ref_listing_completeness: RefListingCompleteness,
+
+    /// Whether this set was read back from a cache rather than fetched by this process.
+    #[serde(skip, default = "read_back")]
+    restored_from_cache: bool,
 
     /// When this data was fetched (skipped in serialization — platform-dependent)
     #[serde(skip)]
@@ -472,15 +487,34 @@ pub(crate) fn rank(a: &Version, b: &Version) -> Ordering {
         .then_with(|| b.as_str().cmp(a.as_str()))
 }
 
-/// How much of a repository's refs a [`Set`] holds.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Listing {
-    /// Some tags or branches are missing, as with a capped API listing.
-    #[default]
-    Partial,
-    /// Every tag and branch is listed, as with a git ref listing.
-    Complete,
+/// A range of semver releases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Series {
+    /// Every release.
+    All,
+    /// Every `major.x.x` release.
+    Major(u32),
+    /// Every `major.minor.x` release.
+    Minor(u32, u32),
+}
+
+impl Series {
+    /// Whether `version` is a semver release in this series.
+    #[must_use]
+    pub fn contains(self, version: &Version) -> bool {
+        version.is_semver()
+            && match self {
+                Self::All => true,
+                Self::Major(major) => version.major() == Some(major),
+                Self::Minor(major, minor) => {
+                    version.major() == Some(major) && version.minor() == Some(minor)
+                }
+            }
+    }
+}
+
+const fn read_back() -> bool {
+    true
 }
 
 /// Information about a specific version
@@ -595,7 +629,10 @@ impl Set {
             default_branch: None,
             branches: std::collections::HashMap::new(),
             other_tags: std::collections::HashMap::new(),
-            listing: Listing::Partial,
+            tag_objects: std::collections::HashMap::new(),
+            other_refs: std::collections::HashMap::new(),
+            ref_listing_completeness: RefListingCompleteness::UnlistedRefsAreUnknown,
+            restored_from_cache: false,
             fetched_at: Some(clock.now()),
             stale: None,
         }
@@ -745,6 +782,67 @@ impl Set {
         self.tag(name).map(|t| t.sha())
     }
 
+    /// Find the highest semver tag in `series`.
+    ///
+    /// Prereleases count only when `allow_prerelease` is set. Ties break as in
+    /// [`Set::find_latest_for`].
+    #[must_use]
+    pub fn newest(&self, series: Series, allow_prerelease: bool) -> Option<&Arc<Info>> {
+        self.semver_tags
+            .list
+            .iter()
+            .filter(|t| series.contains(t.version()))
+            .filter(|t| allow_prerelease || !t.version().is_prerelease())
+            .max_by(|a, b| rank(a.version(), b.version()))
+    }
+
+    /// Every listed ref of the repository with the objects it names.
+    ///
+    /// `HEAD` names the default branch's commit.
+    #[must_use]
+    pub fn ref_snapshot(&self) -> RepositoryRefSnapshot {
+        let target = |name: &FullRefName, commit: &str| {
+            self.tag_objects.get(name.as_str()).map_or_else(
+                || RefTargetObjects::commit(commit),
+                |object| RefTargetObjects::annotated_tag(object.as_str(), commit),
+            )
+        };
+        let mut snapshot = RepositoryRefSnapshot::new(self.ref_listing_completeness.clone());
+        let tags = self
+            .semver_tags
+            .list
+            .iter()
+            .map(|t| (t.version().as_str(), t.sha()))
+            .chain(
+                self.other_tags
+                    .iter()
+                    .map(|(n, s)| (n.as_str(), s.as_str())),
+            );
+        for (name, commit) in tags {
+            let name = FullRefName::tag(name);
+            let objects = target(&name, commit);
+            snapshot.insert(name, objects);
+        }
+        let default_branch = self.default_branch.iter().map(|b| (b.name(), b.sha()));
+        for (name, commit) in
+            default_branch.chain(self.branches.iter().map(|(n, s)| (n.as_str(), s.as_str())))
+        {
+            snapshot.insert(FullRefName::branch(name), RefTargetObjects::commit(commit));
+        }
+        if let Some(branch) = &self.default_branch
+            && let Some(head) = FullRefName::new("HEAD")
+        {
+            snapshot.insert(head, RefTargetObjects::commit(branch.sha()));
+        }
+        for (name, commit) in &self.other_refs {
+            if let Some(name) = FullRefName::new(name.as_str()) {
+                let objects = target(&name, commit);
+                snapshot.insert(name, objects);
+            }
+        }
+        snapshot
+    }
+
     /// Find the latest version that `bump` allows for a current version
     ///
     /// A component that `current` leaves out matches any value, so `v4` under
@@ -832,15 +930,31 @@ impl Set {
             || self.branch_sha(name).is_some()
     }
 
-    /// Set how much of the repository's refs this set holds.
-    pub const fn set_listing(&mut self, listing: Listing) {
-        self.listing = listing;
+    /// Set which refs of the repository the listing omitted.
+    pub fn set_ref_listing_completeness(&mut self, completeness: RefListingCompleteness) {
+        self.ref_listing_completeness = completeness;
     }
 
-    /// Get how much of the repository's refs this set holds.
+    /// Get which refs of the repository the listing omitted.
     #[must_use]
-    pub const fn listing(&self) -> Listing {
-        self.listing
+    pub const fn ref_listing_completeness(&self) -> &RefListingCompleteness {
+        &self.ref_listing_completeness
+    }
+
+    /// Whether this set was read back from a cache rather than fetched by this process.
+    #[must_use]
+    pub const fn restored_from_cache(&self) -> bool {
+        self.restored_from_cache
+    }
+
+    /// Set the full ref name -> tag object SHA map of refs that point at an annotated tag.
+    pub fn set_tag_objects(&mut self, tag_objects: std::collections::HashMap<String, String>) {
+        self.tag_objects = tag_objects;
+    }
+
+    /// Set the full ref name -> commit SHA map of listed refs outside `refs/tags/` and `refs/heads/`.
+    pub fn set_other_refs(&mut self, other_refs: std::collections::HashMap<String, String>) {
+        self.other_refs = other_refs;
     }
 
     /// This set marked as read from an expired cache entry.
@@ -1303,18 +1417,25 @@ mod tests {
     }
 
     #[test]
-    fn restored_set_reads_as_partial() -> Result<(), Box<dyn std::error::Error>> {
+    fn a_restored_set_keeps_its_listing_completeness_and_an_old_entry_reads_as_unknown()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut set = Set::new();
-        set.set_listing(Listing::Complete);
-        let json = serde_json::to_string(&set)?;
-        assert!(!json.contains("listing"), "{json}");
-        let restored: Set = serde_json::from_str(&json)?;
-        assert_eq!(restored.listing(), Listing::Partial);
+        let completeness = RefListingCompleteness::EveryRefIsListedExceptRefsStartingWith(vec![
+            "refs/pull/".into(),
+        ]);
+        set.set_ref_listing_completeness(completeness.clone());
+        let restored: Set = serde_json::from_str(&serde_json::to_string(&set)?)?;
+        assert_eq!(restored.ref_listing_completeness(), &completeness);
+        assert!(restored.restored_from_cache());
+        assert!(!set.restored_from_cache());
 
         let old = r#"{"semver_tags": [], "latest_per_major": {}, "major_tags": {},
             "latest": null, "default_branch": null, "listing": "complete"}"#;
         let restored: Set = serde_json::from_str(old)?;
-        assert_eq!(restored.listing(), Listing::Partial);
+        assert_eq!(
+            restored.ref_listing_completeness(),
+            &RefListingCompleteness::UnlistedRefsAreUnknown
+        );
         Ok(())
     }
 
@@ -1451,7 +1572,10 @@ mod tests {
             default_branch: None,
             branches: HashMap::new(),
             other_tags: HashMap::new(),
-            listing: Listing::Partial,
+            tag_objects: HashMap::new(),
+            other_refs: HashMap::new(),
+            ref_listing_completeness: RefListingCompleteness::UnlistedRefsAreUnknown,
+            restored_from_cache: false,
             fetched_at: None,
             stale: None,
         };
@@ -1483,7 +1607,10 @@ mod tests {
             default_branch: None,
             branches: HashMap::new(),
             other_tags: HashMap::new(),
-            listing: Listing::Partial,
+            tag_objects: HashMap::new(),
+            other_refs: HashMap::new(),
+            ref_listing_completeness: RefListingCompleteness::UnlistedRefsAreUnknown,
+            restored_from_cache: false,
             fetched_at: None,
             stale: None,
         };
@@ -1510,7 +1637,10 @@ mod tests {
             default_branch: None,
             branches: HashMap::new(),
             other_tags: HashMap::new(),
-            listing: Listing::Partial,
+            tag_objects: HashMap::new(),
+            other_refs: HashMap::new(),
+            ref_listing_completeness: RefListingCompleteness::UnlistedRefsAreUnknown,
+            restored_from_cache: false,
             fetched_at: None,
             stale: None,
         };
@@ -1542,7 +1672,10 @@ mod tests {
             default_branch: None,
             branches: HashMap::new(),
             other_tags: HashMap::new(),
-            listing: Listing::Partial,
+            tag_objects: HashMap::new(),
+            other_refs: HashMap::new(),
+            ref_listing_completeness: RefListingCompleteness::UnlistedRefsAreUnknown,
+            restored_from_cache: false,
             fetched_at: None,
             stale: None,
         };
@@ -1613,6 +1746,84 @@ mod tests {
             Some("v3.1.0")
         );
         assert!(vs.full_tag_on("c").is_none());
+    }
+
+    #[test]
+    fn ref_snapshot_lists_tags_branches_head_and_other_refs_with_their_objects()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::ref_resolution::RefPresenceInSnapshot;
+
+        let mut vs = Set::from_tags([
+            ("v1".to_string(), "a".to_string()),
+            ("nightly".to_string(), "b".to_string()),
+        ]);
+        vs.set_branches(HashMap::from([("dev".to_string(), "d".to_string())]));
+        vs.set_default_branch(BranchInfo::new("main", "m"));
+        vs.set_tag_objects(HashMap::from([(
+            "refs/tags/v1".to_string(),
+            "t".to_string(),
+        )]));
+        vs.set_other_refs(HashMap::from([(
+            "refs/remotes/x".to_string(),
+            "x".to_string(),
+        )]));
+        vs.set_ref_listing_completeness(RefListingCompleteness::EveryRefIsListed);
+
+        let snapshot = vs.ref_snapshot();
+        let full = |name: &str| FullRefName::new(name).ok_or("not a full ref name");
+        let present = |name: FullRefName| match snapshot.presence_of(&name) {
+            RefPresenceInSnapshot::Present(target) => Some(target.clone()),
+            RefPresenceInSnapshot::Absent | RefPresenceInSnapshot::Unknown => None,
+        };
+
+        assert_eq!(
+            present(FullRefName::tag("v1")),
+            Some(RefTargetObjects::annotated_tag("t", "a"))
+        );
+        assert_eq!(
+            present(FullRefName::tag("nightly")),
+            Some(RefTargetObjects::commit("b"))
+        );
+        assert_eq!(
+            present(FullRefName::branch("dev")),
+            Some(RefTargetObjects::commit("d"))
+        );
+        assert_eq!(
+            present(FullRefName::branch("main")),
+            Some(RefTargetObjects::commit("m"))
+        );
+        assert_eq!(present(full("HEAD")?), Some(RefTargetObjects::commit("m")));
+        assert_eq!(
+            present(full("refs/remotes/x")?),
+            Some(RefTargetObjects::commit("x"))
+        );
+        assert_eq!(
+            snapshot.presence_of(&FullRefName::tag("v9")),
+            RefPresenceInSnapshot::Absent
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn newest_scopes_to_a_series_and_skips_prereleases_unless_allowed() {
+        let vs = Set::from_tags(
+            [
+                ("v1", "a"),
+                ("v1.4.0", "a"),
+                ("v1.5.0-rc.1", "b"),
+                ("v2", "c"),
+                ("v2.0.0", "c"),
+            ]
+            .map(|(n, s)| (n.to_string(), s.to_string())),
+        );
+        let newest = |series, pre| vs.newest(series, pre).map(|t| t.version().as_str());
+        assert_eq!(newest(Series::Major(1), false), Some("v1.4.0"));
+        assert_eq!(newest(Series::Major(1), true), Some("v1.5.0-rc.1"));
+        assert_eq!(newest(Series::Minor(1, 4), false), Some("v1.4.0"));
+        assert_eq!(newest(Series::Minor(1, 5), false), None);
+        assert_eq!(newest(Series::Minor(1, 5), true), Some("v1.5.0-rc.1"));
+        assert_eq!(newest(Series::All, false), Some("v2.0.0"));
+        assert_eq!(newest(Series::Major(3), true), None);
     }
 
     #[test]

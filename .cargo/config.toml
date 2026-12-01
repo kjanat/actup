@@ -1,5 +1,7 @@
 #:schema https://www.schemastore.org/cargo-config.json
 
+include = [{ path = "local.toml", optional = true }]
+
 [alias]
 i = "install"
 

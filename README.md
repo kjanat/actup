@@ -112,6 +112,28 @@ actup update --dry-run
 | `schema`      | Output JSON schema for config file             |
 | `completions` | Generate shell completions                     |
 
+### Quick Lookup
+
+`actup owner/repo@ref` prints the ref the host runs for `ref`, then the newest
+release in its minor range and in its major range:
+
+```console
+$ actup denoland/setup-deno@v2
+denoland/setup-deno@v2
+  v2      refs/heads/v2     22d081ff2d3a40755e97629de92e3bcbfa7cf2ed  v2.0.5
+  v2.x.x  refs/tags/v2.0.5  22d081ff2d3a40755e97629de92e3bcbfa7cf2ed
+```
+
+The second column names the matched ref, `commit` for a full SHA, or
+`provider lookup` when the ref listing cannot decide and the provider API
+resolved the ref. Rows marked `lower priority` list other refs that git also
+matches with the same name, which lose to the first row. `--format json` reports
+`selected_ref`, `lower_priority_matching_refs`, `latest_release_in_same_minor`,
+`latest_release_in_same_major` and `latest_release_overall`. It also keeps
+`latest`, `latest_sha`, `constraint` and `exact_version`. `latest` is the major
+tag of the requested major, or of the newest release without a ref, and
+`exact_version` is the full release tag on that major tag's commit.
+
 ### Output Formats
 
 ```sh
