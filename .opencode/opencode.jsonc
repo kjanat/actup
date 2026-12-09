@@ -7,7 +7,23 @@
 	"formatter": {
 		"kprint": {
 			"command": ["kprint", "fmt", "$FILE"],
-			"extensions": [".sh", ".bash", ".toml", ".svg", ".json", ".rs", ".md", ".ts", ".mts", ".cts", ".js", ".mjs", ".cjs", ".yml", ".yaml"],
+			"extensions": [
+				".sh",
+				".bash",
+				".toml",
+				".svg",
+				".json",
+				".rs",
+				".md",
+				".ts",
+				".mts",
+				".cts",
+				".js",
+				".mjs",
+				".cjs",
+				".yml",
+				".yaml"
+			],
 		},
 	},
 	"lsp": {
